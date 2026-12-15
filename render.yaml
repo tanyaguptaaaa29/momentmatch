@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: momentmatch
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: GOOGLE_DRIVE_API_KEY
+        sync: false
+      - key: REC_MODEL
+        value: w600k_mbf.onnx
+      - key: MAX_SCAN_CONCURRENCY
+        value: "4"
+      - key: ORT_INTRA_THREADS
+        value: "1"
+      - key: ALLOW_LOCAL_FOLDERS
+        value: "false"

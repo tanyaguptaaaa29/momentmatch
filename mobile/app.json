@@ -1,0 +1,31 @@
+{
+  "expo": {
+    "name": "MomentMatch",
+    "slug": "momentmatch",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "Take a selfie so MomentMatch can find your wedding and event photos.",
+        "NSPhotoLibraryUsageDescription": "Pick a clear selfie and save matched event photos to your gallery.",
+        "NSPhotoLibraryAddUsageDescription": "Save your selected wedding and event photos to your phone."
+      }
+    },
+    "android": {
+      "permissions": [
+        "CAMERA",
+        "READ_MEDIA_IMAGES",
+        "WRITE_EXTERNAL_STORAGE"
+      ]
+    },
+    "plugins": [
+      "expo-image-picker",
+      "expo-media-library",
+      "expo-asset",
+      "expo-font"
+    ]
+  }
+}
