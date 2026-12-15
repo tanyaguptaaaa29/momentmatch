@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   FlatList,
   Image,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -15,13 +16,16 @@ import {
 import * as Clipboard from "expo-clipboard";
 import { Ionicons } from "@expo/vector-icons";
 import { showAlert } from "../utils/alerts";
+import { requestGoogleDriveAccessToken } from "../utils/googleAuth";
 import {
   buildThumbnailUrl,
   downloadSelectedAsZip,
   fetchProfiles,
+  getDriveExportStatus,
   getScanStatus,
   requeryScan,
   savePhotoToGallery,
+  startDriveExport,
   updatePhotoMarks,
 } from "../api/client";
 import { ConfettiBurst } from "../components/ConfettiBurst";
@@ -30,7 +34,7 @@ import { MemoryReelModal } from "../components/MemoryReelModal";
 import { PhotoPreviewModal } from "../components/PhotoPreviewModal";
 import { SensitivitySelector } from "../components/SensitivitySelector";
 import { EventTheme } from "../theme/eventThemes";
-import { MatchedPhoto, ProfileSummary, ScanStatusResponse, SensitivityMode } from "../types";
+import { DriveExportStatus, MatchedPhoto, ProfileSummary, ScanStatusResponse, SensitivityMode } from "../types";
 
 type FilterTab = "all" | "solo" | "group" | "favorites";
 
@@ -146,6 +150,8 @@ interface Props {
   theme: EventTheme;
   backendUrl: string;
   oauthToken: string;
+  onChangeOauthToken: (tok: string) => void;
+  googleClientId: string;
   job: ScanStatusResponse;
   onUpdateJob: (next: ScanStatusResponse) => void;
   onNewScan: () => void;
@@ -155,6 +161,8 @@ export const GalleryScreen: React.FC<Props> = ({
   theme,
   backendUrl,
   oauthToken,
+  onChangeOauthToken,
+  googleClientId,
   job,
   onUpdateJob,
   onNewScan,
@@ -175,6 +183,7 @@ export const GalleryScreen: React.FC<Props> = ({
   const [requerying, setRequerying] = useState(false);
   const [savingBatch, setSavingBatch] = useState(false);
   const [saveProgress, setSaveProgress] = useState("");
+  const [driveExport, setDriveExport] = useState<DriveExportStatus | null>(null);
   const confettiShownRef = useRef(false);
 
   useEffect(() => {
@@ -310,8 +319,11 @@ export const GalleryScreen: React.FC<Props> = ({
       if (Platform.OS === "web") {
         setSaveProgress(`Preparing ZIP of ${targets.length} HD photos...`);
         const ids = targets.map((t) => t.file_id);
-        await downloadSelectedAsZip(backendUrl, job.folder_id, ids, oauthToken);
+        const res = await downloadSelectedAsZip(backendUrl, job.folder_id, ids, oauthToken);
         markPhotosSaved(ids);
+        if (res.copied < res.total) {
+          showAlert("ZIP Ready (Partial)", `Downloaded ${res.copied} of ${res.total} photos.`);
+        }
         return;
       }
 
@@ -337,6 +349,73 @@ export const GalleryScreen: React.FC<Props> = ({
       );
     } catch (err: any) {
       showAlert("Download Failed", err?.message || "Could not download selected photos.");
+    } finally {
+      setSavingBatch(false);
+      setSaveProgress("");
+    }
+  };
+
+  const handleSaveToDrive = async () => {
+    const targets = filtered.filter((m) => selectedIds.has(m.file_id));
+    if (targets.length === 0) return;
+
+    setSavingBatch(true);
+    setSaveProgress("Connecting Google Drive...");
+    try {
+      let token = oauthToken.trim();
+      if (!token) {
+        token = await requestGoogleDriveAccessToken(googleClientId);
+        onChangeOauthToken(token);
+      }
+
+      const personLabel = activeProfile?.name || "My";
+      const folderName = `MomentMatch - ${personLabel} (${targets.length} Photos)`;
+      const ids = targets.map((t) => t.file_id);
+
+      let started: DriveExportStatus;
+      try {
+        started = await startDriveExport({
+          backendUrl,
+          folderId: job.folder_id,
+          fileIds: ids,
+          oauthToken: token,
+          folderName,
+          makePublic: true,
+        });
+      } catch (err: any) {
+        if (String(err?.message || "").toLowerCase().includes("expired") || String(err?.message || "").toLowerCase().includes("sign in")) {
+          token = await requestGoogleDriveAccessToken(googleClientId);
+          onChangeOauthToken(token);
+          started = await startDriveExport({
+            backendUrl,
+            folderId: job.folder_id,
+            fileIds: ids,
+            oauthToken: token,
+            folderName,
+            makePublic: true,
+          });
+        } else {
+          throw err;
+        }
+      }
+
+      setDriveExport(started);
+      let current = started;
+      while (current.status === "running") {
+        setSaveProgress(`Saving to Drive: ${current.copied} / ${current.total}...`);
+        await new Promise((r) => setTimeout(r, 700));
+        current = await getDriveExportStatus(backendUrl, current.export_id);
+        setDriveExport(current);
+      }
+
+      if (current.status === "failed") {
+        throw new Error(current.error || current.message || "Google Drive export failed.");
+      }
+
+      markPhotosSaved(ids);
+      setShowConfetti(true);
+    } catch (err: any) {
+      showAlert("Google Drive Save Failed", err?.message || "Could not save photos to Google Drive.");
     } finally {
       setSavingBatch(false);
       setSaveProgress("");
@@ -511,6 +590,50 @@ export const GalleryScreen: React.FC<Props> = ({
         </View>
       )}
 
+      {driveExport && (
+        <View style={[styles.driveBanner, driveExport.status === "failed" && styles.driveBannerError]}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.driveBannerTitle}>
+              {driveExport.status === "running"
+                ? `Saving to Google Drive (${driveExport.copied}/${driveExport.total})...`
+                : driveExport.status === "completed"
+                ? `Drive Folder Ready (${driveExport.copied}/${driveExport.total} photos)`
+                : "Google Drive Export Issue"}
+            </Text>
+            <Text style={styles.driveBannerSub} numberOfLines={1}>
+              {driveExport.folder_url || driveExport.message}
+            </Text>
+          </View>
+          {driveExport.folder_url ? (
+            <View style={styles.driveBannerActions}>
+              <Pressable
+                onPress={async () => {
+                  await Clipboard.setStringAsync(driveExport.folder_url);
+                  showAlert("Link Copied", driveExport.folder_url);
+                }}
+                style={styles.driveBannerBtn}
+              >
+                <Ionicons name="copy-outline" size={14} color="#166534" />
+                <Text style={styles.driveBannerBtnText}>Copy</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  if (Platform.OS === "web" && typeof window !== "undefined") {
+                    window.open(driveExport.folder_url, "_blank", "noopener,noreferrer");
+                  } else {
+                    Linking.openURL(driveExport.folder_url);
+                  }
+                }}
+                style={[styles.driveBannerBtn, { backgroundColor: "#166534" }]}
+              >
+                <Ionicons name="open-outline" size={14} color="#FFFFFF" />
+                <Text style={[styles.driveBannerBtnText, { color: "#FFFFFF" }]}>Open</Text>
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
+      )}
+
       {filtered.length === 0 ? (
         <View style={styles.empty}>
           <Ionicons name="images-outline" size={50} color="#A1A1AA" />
@@ -551,27 +674,38 @@ export const GalleryScreen: React.FC<Props> = ({
 
       {selectedIds.size > 0 && (
         <View style={styles.footerBar}>
-          <Pressable
-            onPress={handleSaveSelected}
-            disabled={savingBatch}
-            style={[styles.downloadCta, { backgroundColor: theme.accent }]}
-          >
-            {savingBatch ? (
-              <>
-                <ActivityIndicator color="#FFFFFF" />
-                <Text style={styles.downloadText}>{saveProgress}</Text>
-              </>
-            ) : (
-              <>
-                <Ionicons name="cloud-download-outline" size={20} color="#FFFFFF" />
-                <Text style={styles.downloadText}>
-                  {Platform.OS === "web"
-                    ? `Download ZIP (${selectedIds.size} HD Photos)`
-                    : `Save ${selectedIds.size} Selected to Phone`}
-                </Text>
-              </>
-            )}
-          </Pressable>
+          <View style={styles.footerRow}>
+            <Pressable
+              onPress={handleSaveToDrive}
+              disabled={savingBatch}
+              style={[styles.driveCta, { backgroundColor: "#15803D" }]}
+            >
+              {savingBatch ? (
+                <>
+                  <ActivityIndicator color="#FFFFFF" />
+                  <Text style={styles.downloadText}>{saveProgress || "Saving to Drive..."}</Text>
+                </>
+              ) : (
+                <>
+                  <Ionicons name="logo-google" size={18} color="#FFFFFF" />
+                  <Text style={styles.downloadText}>
+                    Save {selectedIds.size} to My Drive Link
+                  </Text>
+                </>
+              )}
+            </Pressable>
+
+            <Pressable
+              onPress={handleSaveSelected}
+              disabled={savingBatch}
+              style={[styles.zipBtn, { backgroundColor: theme.accent }]}
+            >
+              <Ionicons name="cloud-download-outline" size={18} color="#FFFFFF" />
+              <Text style={styles.zipBtnText}>
+                {Platform.OS === "web" ? "ZIP" : "Phone"}
+              </Text>
+            </Pressable>
+          </View>
         </View>
       )}
 
@@ -697,6 +831,36 @@ const styles = StyleSheet.create({
   emptyTitle: { fontSize: 17, fontWeight: "700", color: "#18181B", marginTop: 12 },
   emptySub: { fontSize: 13.5, color: "#71717A", textAlign: "center", marginTop: 6, lineHeight: 19 },
   footerBar: { position: "absolute", left: 0, right: 0, bottom: 0, padding: 14, backgroundColor: "rgba(255,255,255,0.96)", borderTopWidth: 1, borderTopColor: "#EFE9E6" },
+  footerRow: { width: "100%", maxWidth: 640, alignSelf: "center", flexDirection: "row", gap: 10 },
+  driveCta: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, paddingVertical: 15, paddingHorizontal: 14, borderRadius: 14 },
+  zipBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingVertical: 15, paddingHorizontal: 18, borderRadius: 14 },
+  zipBtnText: { color: "#FFFFFF", fontSize: 14.5, fontWeight: "800" },
+  driveBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    backgroundColor: "#DCFCE7",
+    borderBottomWidth: 1,
+    borderBottomColor: "#86EFAC",
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  driveBannerError: { backgroundColor: "#FEE2E2", borderBottomColor: "#FCA5A5" },
+  driveBannerTitle: { fontSize: 13, fontWeight: "800", color: "#14532D" },
+  driveBannerSub: { fontSize: 11.5, color: "#166534", marginTop: 1 },
+  driveBannerActions: { flexDirection: "row", gap: 6 },
+  driveBannerBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    backgroundColor: "#FFFFFF",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: "#86EFAC",
+  },
+  driveBannerBtnText: { fontSize: 12, fontWeight: "700", color: "#166534" },
   downloadCta: { width: "100%", maxWidth: 540, alignSelf: "center", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, paddingVertical: 15, borderRadius: 14 },
   downloadText: { color: "#FFFFFF", fontSize: 15, fontWeight: "800" },
 });

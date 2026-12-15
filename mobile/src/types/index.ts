@@ -72,3 +72,23 @@ export interface SelfieAsset {
   fileName?: string | null;
   mimeType?: string | null;
 }
+
+export interface ServerHealthInfo {
+  status: string;
+  drive_api_key_configured: boolean;
+  google_oauth_client_id?: string;
+  ttl_days: number;
+}
+
+export interface DriveExportStatus {
+  export_id: string;
+  status: "running" | "completed" | "failed";
+  folder_id: string;
+  folder_url: string;
+  folder_name: string;
+  total: number;
+  copied: number;
+  failed: number;
+  message: string;
+  error?: string | null;
+}

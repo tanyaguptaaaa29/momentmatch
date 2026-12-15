@@ -2,6 +2,7 @@ import { Platform } from "react-native";
 import { File, Paths } from "expo-file-system";
 import * as MediaLibrary from "expo-media-library";
 import {
+  DriveExportStatus,
   MatchedPhoto,
   ProfileSummary,
   RecentScanSummary,
@@ -9,6 +10,7 @@ import {
   ScanStatusResponse,
   SelfieAsset,
   SensitivityMode,
+  ServerHealthInfo,
 } from "../types";
 
 export function defaultBackendUrl(): string {
@@ -59,6 +61,11 @@ async function appendSelfiesToForm(form: FormData, selfies: SelfieAsset[]): Prom
       form.append("selfies", { uri: asset.uri, name, type } as any);
     }
   }
+}
+
+export async function fetchServerHealth(backendUrl: string): Promise<ServerHealthInfo> {
+  const res = await fetch(`${cleanBaseUrl(backendUrl)}/health`);
+  return parseJsonOrThrow<ServerHealthInfo>(res);
 }
 
 export async function fetchRecentScans(backendUrl: string): Promise<RecentScanSummary[]> {
@@ -206,7 +213,7 @@ export async function downloadSelectedAsZip(
   folderId: string,
   fileIds: string[],
   oauthToken?: string
-): Promise<void> {
+): Promise<{ copied: number; total: number }> {
   const res = await fetch(`${cleanBaseUrl(backendUrl)}/api/photos/${folderId}/zip`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -216,15 +223,47 @@ export async function downloadSelectedAsZip(
     const msg = await res.text();
     throw new Error(msg || `ZIP download failed (${res.status})`);
   }
+  const copied = Number(res.headers.get("X-MomentMatch-Copied") || fileIds.length);
+  const total = Number(res.headers.get("X-MomentMatch-Total") || fileIds.length);
   const blob = await res.blob();
   const objectUrl = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = objectUrl;
-  a.download = `momentmatch_${fileIds.length}_photos.zip`;
+  a.download = `momentmatch_${copied}_photos.zip`;
   document.body.appendChild(a);
   a.click();
   a.remove();
   URL.revokeObjectURL(objectUrl);
+  return { copied, total };
+}
+
+export async function startDriveExport(params: {
+  backendUrl: string;
+  folderId: string;
+  fileIds: string[];
+  oauthToken: string;
+  folderName: string;
+  makePublic?: boolean;
+}): Promise<DriveExportStatus> {
+  const res = await fetch(`${cleanBaseUrl(params.backendUrl)}/api/photos/${params.folderId}/drive-export`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      file_ids: params.fileIds,
+      oauth_token: params.oauthToken.trim(),
+      folder_name: params.folderName.trim() || "MomentMatch Photos",
+      make_public: params.makePublic ?? true,
+    }),
+  });
+  return parseJsonOrThrow<DriveExportStatus>(res);
+}
+
+export async function getDriveExportStatus(
+  backendUrl: string,
+  exportId: string
+): Promise<DriveExportStatus> {
+  const res = await fetch(`${cleanBaseUrl(backendUrl)}/api/drive-exports/${exportId}`);
+  return parseJsonOrThrow<DriveExportStatus>(res);
 }
 
 export async function savePhotoToGallery(photo: MatchedPhoto, oauthToken?: string): Promise<void> {

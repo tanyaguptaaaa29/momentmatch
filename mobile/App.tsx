@@ -1,7 +1,7 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
-import { defaultBackendUrl, getScanStatus, startScan } from "./src/api/client";
+import { defaultBackendUrl, fetchServerHealth, getScanStatus, startScan } from "./src/api/client";
 import { GalleryScreen } from "./src/screens/GalleryScreen";
 import { HomeScreen } from "./src/screens/HomeScreen";
 import { ScanProgressScreen } from "./src/screens/ScanProgressScreen";
@@ -12,8 +12,23 @@ export default function App() {
   const [themeId, setThemeId] = useState<EventThemeId>("wedding");
   const [backendUrl, setBackendUrl] = useState<string>(defaultBackendUrl);
   const [oauthToken, setOauthToken] = useState<string>("");
+  const [googleClientId, setGoogleClientId] = useState<string>("");
   const [activeJob, setActiveJob] = useState<ScanStatusResponse | null>(null);
   const [viewingLiveGallery, setViewingLiveGallery] = useState<boolean>(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchServerHealth(backendUrl)
+      .then((info) => {
+        if (!cancelled && info.google_oauth_client_id && !googleClientId) {
+          setGoogleClientId(info.google_oauth_client_id);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [backendUrl]);
 
   const theme = EVENT_THEMES[themeId];
 
@@ -65,6 +80,8 @@ export default function App() {
             onChangeBackendUrl={setBackendUrl}
             oauthToken={oauthToken}
             onChangeOauthToken={setOauthToken}
+            googleClientId={googleClientId}
+            onChangeGoogleClientId={setGoogleClientId}
             onSubmitScan={handleSubmitScan}
             onOpenRecentJob={handleOpenRecentJob}
           />
@@ -85,6 +102,8 @@ export default function App() {
             theme={theme}
             backendUrl={backendUrl}
             oauthToken={oauthToken}
+            onChangeOauthToken={setOauthToken}
+            googleClientId={googleClientId}
             job={activeJob}
             onUpdateJob={setActiveJob}
             onNewScan={handleReset}

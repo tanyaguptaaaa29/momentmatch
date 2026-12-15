@@ -261,3 +261,50 @@ def test_multi_profile_duo_matching_and_favorites(tmp_path: Path, monkeypatch):
         # Switch primary profile to Mom without partner filter
         mom_job = client.post("/api/scans/job_duo/requery", json={"profile_id": p2["profile_id"], "clear_partner": True}).json()
         assert {m["file_id"] for m in mom_job["matches"]} == {"p_duo", "p_mom"}
+
+
+def test_drive_export_creates_folder_and_copies_all_photos(tmp_path: Path, monkeypatch):
+    test_store = EventVectorStore(tmp_path / "export.db", ttl_days=7, thumbs_dir=tmp_path / "thumbs")
+    monkeypatch.setattr(main_mod, "store", test_store)
+
+    v_me = np.zeros(512, dtype=np.float32)
+    v_me[0] = 1.0
+
+    test_store.reset_folder_index("evt_exp", total_photos=2)
+    test_store.save_photo_faces("evt_exp", "f1", "img1.jpg", "image/jpeg", "", "", None, 800, 600, [(0.98, v_me)])
+    test_store.save_photo_faces("evt_exp", "f2", "img2.jpg", "image/jpeg", "", "", None, 800, 600, [(0.97, v_me)])
+    test_store.mark_folder_completed("evt_exp", indexed_faces=2)
+
+    async def fake_create_drive_folder(client, oauth_token, folder_name, make_public=True):
+        return "new_folder_123", "https://drive.google.com/drive/folders/new_folder_123"
+
+    copied_calls = []
+
+    async def fake_copy_or_upload(client, oauth_token, dest_folder_id, file_id, file_name, mime_type, local_path=None, api_key=None):
+        copied_calls.append((dest_folder_id, file_id, file_name))
+        return True
+
+    monkeypatch.setattr(main_mod, "create_drive_folder", fake_create_drive_folder)
+    monkeypatch.setattr(main_mod, "copy_or_upload_to_drive_folder", fake_copy_or_upload)
+
+    with TestClient(main_mod.app) as client:
+        res = client.post(
+            "/api/photos/evt_exp/drive-export",
+            json={
+                "file_ids": ["f1", "f2"],
+                "oauth_token": "ya29.fake_oauth_token_123456",
+                "folder_name": "Tanya Wedding Picks",
+                "make_public": True,
+            },
+        )
+        assert res.status_code == 200
+        exp = res.json()
+        assert exp["folder_url"] == "https://drive.google.com/drive/folders/new_folder_123"
+
+        status_res = client.get(f"/api/drive-exports/{exp['export_id']}")
+        assert status_res.status_code == 200
+        st = status_res.json()
+        assert st["status"] == "completed"
+        assert st["copied"] == 2
+        assert st["failed"] == 0
+        assert len(copied_calls) == 2

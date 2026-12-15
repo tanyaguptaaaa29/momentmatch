@@ -14,6 +14,7 @@ import * as ImagePicker from "expo-image-picker";
 import { Ionicons } from "@expo/vector-icons";
 import { deleteProfile, fetchProfiles, fetchRecentScans, saveNamedProfile } from "../api/client";
 import { showAlert } from "../utils/alerts";
+import { requestGoogleDriveAccessToken } from "../utils/googleAuth";
 import { EventBackdrop } from "../components/EventBackdrop";
 import { SensitivitySelector } from "../components/SensitivitySelector";
 import { EVENT_THEME_LIST, EventTheme, EventThemeId } from "../theme/eventThemes";
@@ -26,6 +27,8 @@ interface Props {
   onChangeBackendUrl: (url: string) => void;
   oauthToken: string;
   onChangeOauthToken: (tok: string) => void;
+  googleClientId: string;
+  onChangeGoogleClientId: (id: string) => void;
   onSubmitScan: (payload: {
     driveUrl: string;
     sensitivity: SensitivityMode;
@@ -44,6 +47,8 @@ export const HomeScreen: React.FC<Props> = ({
   onChangeBackendUrl,
   oauthToken,
   onChangeOauthToken,
+  googleClientId,
+  onChangeGoogleClientId,
   onSubmitScan,
   onOpenRecentJob,
 }) => {
@@ -516,11 +521,37 @@ export const HomeScreen: React.FC<Props> = ({
                 autoCorrect={false}
                 style={styles.advInput}
               />
-              <Text style={[styles.advLabel, { marginTop: 12 }]}>Google OAuth Token (Optional, for private links)</Text>
+              <Text style={[styles.advLabel, { marginTop: 12 }]}>Google OAuth Client ID (for 1-click Save to Drive)</Text>
+              <TextInput
+                value={googleClientId}
+                onChangeText={onChangeGoogleClientId}
+                placeholder="Paste xxxxx.apps.googleusercontent.com"
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={styles.advInput}
+              />
+              <Pressable
+                onPress={async () => {
+                  try {
+                    const tok = await requestGoogleDriveAccessToken(googleClientId);
+                    onChangeOauthToken(tok);
+                    showAlert("Google Connected", "Signed in! You can now save matched photos directly to a Google Drive folder.");
+                  } catch (err: any) {
+                    showAlert("Google Sign-In", err?.message || "Could not sign in with Google.");
+                  }
+                }}
+                style={[styles.saveProfileBtn, { borderColor: theme.accentBorder, backgroundColor: theme.accentSoft, marginTop: 10 }]}
+              >
+                <Ionicons name="logo-google" size={16} color={theme.accent} />
+                <Text style={[styles.saveProfileText, { color: theme.accent }]}>
+                  {oauthToken ? "Google Drive Connected (Reconnect)" : "Sign in with Google Drive"}
+                </Text>
+              </Pressable>
+              <Text style={[styles.advLabel, { marginTop: 12 }]}>Google OAuth Token (Optional manual fallback)</Text>
               <TextInput
                 value={oauthToken}
                 onChangeText={onChangeOauthToken}
-                placeholder="Paste Bearer token if folder isn't public"
+                placeholder="Auto-filled after Google Sign-In, or paste Bearer token"
                 autoCapitalize="none"
                 autoCorrect={false}
                 secureTextEntry

@@ -107,12 +107,14 @@ class FaceEngine:
         min_face_px: int = 24,
         rec_model: str = "w600k_r50.onnx",
         ort_intra_threads: int = 2,
+        det_size: int = 640,
     ) -> None:
         self.models_dir = models_dir
         self.min_det_score = min_det_score
         self.min_face_px = min_face_px
         self.rec_model = rec_model
         self.ort_intra_threads = max(1, ort_intra_threads)
+        self.det_size = det_size if det_size in (320, 480, 640) else 640
         self._lock = threading.Lock()
         self._det_sess: Optional[ort.InferenceSession] = None
         self._rec_sess: Optional[ort.InferenceSession] = None
@@ -170,6 +172,7 @@ class FaceEngine:
             # w600k_r50 (174 MB ResNet-50) runs ~50x faster on CoreML/CUDA (~8.8 ms/face).
             det_providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if "CUDAExecutionProvider" in available else ["CPUExecutionProvider"]
 
+            ort.set_default_logger_severity(3)
             sess_opts = ort.SessionOptions()
             sess_opts.log_severity_level = 3
             sess_opts.intra_op_num_threads = self.ort_intra_threads
@@ -190,7 +193,7 @@ class FaceEngine:
         assert self._det_sess is not None and self._rec_sess is not None
         det_in = self._det_sess.get_inputs()[0].name
         rec_in = self._rec_sess.get_inputs()[0].name
-        self._det_sess.run(None, {det_in: np.zeros((1, 3, 640, 640), dtype=np.float32)})
+        self._det_sess.run(None, {det_in: np.zeros((1, 3, self.det_size, self.det_size), dtype=np.float32)})
         self._rec_sess.run(None, {rec_in: np.zeros((1, 3, 112, 112), dtype=np.float32)})
 
     def _get_anchors(self, height: int, width: int, stride: int, num_anchors: int = 2) -> np.ndarray:
@@ -208,7 +211,7 @@ class FaceEngine:
     def detect_and_embed(
         self,
         raw_bytes: bytes,
-        det_size: int = 640,
+        det_size: Optional[int] = None,
     ) -> list[tuple[float, np.ndarray, tuple[int, int, int, int]]]:
         """Detect all clear faces in an image and return [(score, embedding_512, bbox), ...]."""
         if not raw_bytes:
@@ -219,8 +222,8 @@ class FaceEngine:
         self._load()
         assert self._det_sess is not None and self._rec_sess is not None
 
-        # Always use fixed 640x640 shape so CoreML/ANE hardware acceleration runs with zero recompilation.
-        det_size = 640
+        # Use configured fixed size (e.g. 640 locally on CoreML, 320 on low-CPU cloud).
+        det_size = det_size if det_size in (320, 480, 640) else self.det_size
 
         h, w = rgb.shape[:2]
         scale = min(det_size / float(h), det_size / float(w))

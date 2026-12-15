@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     )
 
     google_drive_api_key: str = ""
+    google_oauth_client_id: str = ""
     data_dir: Path = BACKEND_ROOT / "data"
     web_dir: Path = BACKEND_ROOT / "web"
     index_ttl_days: int = 7
@@ -53,6 +54,8 @@ class Settings(BaseSettings):
     preview_thumb_max_px: int = 560
     min_det_score: float = 0.50
     min_face_px: int = 24
+    det_size: int = 640
+    eager_thumbnails: bool = True
     rec_model: str = "w600k_r50.onnx"
     ort_intra_threads: int = 2
     allow_local_folders: bool = True

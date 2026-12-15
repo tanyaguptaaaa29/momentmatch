@@ -5,14 +5,17 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import hashlib
+import json
 from pathlib import Path
 import re
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
+import uuid
 
 import httpx
 
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3/files"
+DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3/files"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
@@ -88,20 +91,40 @@ def _auth_params_and_headers(api_key: Optional[str], oauth_token: Optional[str])
     return params, headers
 
 
-async def _drive_get_with_retry(
+def _is_retryable_drive_response(resp: httpx.Response) -> bool:
+    if resp.status_code in (429, 500, 502, 503, 504):
+        return True
+    if resp.status_code == 403:
+        body = resp.text.lower()
+        return "ratelimitexceeded" in body or "userratelimitexceeded" in body or "quotaexceeded" in body
+    return False
+
+
+async def _drive_request_with_retry(
     client: httpx.AsyncClient,
+    method: str,
     url: str,
+    *,
     params: Optional[dict[str, str]] = None,
     headers: Optional[dict[str, str]] = None,
-    retries: int = 3,
+    json_body: Optional[dict[str, Any]] = None,
+    content: Optional[bytes] = None,
+    retries: int = 4,
 ) -> httpx.Response:
-    """Perform an HTTP GET with exponential backoff for rate limits and transient errors."""
-    delay = 0.6
+    """Perform an HTTP request with exponential backoff for Drive rate limits and transient errors."""
+    delay = 0.8
     last_exc: Optional[Exception] = None
     for attempt in range(retries + 1):
         try:
-            resp = await client.get(url, params=params, headers=headers)
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
+            resp = await client.request(
+                method,
+                url,
+                params=params,
+                headers=headers,
+                json=json_body,
+                content=content,
+            )
+            if _is_retryable_drive_response(resp) and attempt < retries:
                 await asyncio.sleep(delay)
                 delay *= 2.0
                 continue
@@ -113,6 +136,16 @@ async def _drive_get_with_retry(
             await asyncio.sleep(delay)
             delay *= 2.0
     raise DriveAccessError(f"Failed contacting Google Drive: {last_exc}")
+
+
+async def _drive_get_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    params: Optional[dict[str, str]] = None,
+    headers: Optional[dict[str, str]] = None,
+    retries: int = 4,
+) -> httpx.Response:
+    return await _drive_request_with_retry(client, "GET", url, params=params, headers=headers, retries=retries)
 
 
 async def list_folder_photos(
@@ -248,6 +281,7 @@ async def fetch_full_resolution_photo(
     local_path: Optional[str] = None,
     api_key: Optional[str] = None,
     oauth_token: Optional[str] = None,
+    client: Optional[httpx.AsyncClient] = None,
 ) -> tuple[bytes, str]:
     """Fetch original full-resolution photo bytes for user-selected downloads."""
     if local_path:
@@ -258,9 +292,10 @@ async def fetch_full_resolution_photo(
         return p.read_bytes(), mime
 
     auth_params, auth_headers = _auth_params_and_headers(api_key, oauth_token)
-    async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+
+    async def _fetch(active_client: httpx.AsyncClient) -> tuple[bytes, str]:
         resp = await _drive_get_with_retry(
-            client,
+            active_client,
             f"{DRIVE_API_BASE}/{file_id}",
             params={**auth_params, "alt": "media", "supportsAllDrives": "true"},
             headers=auth_headers,
@@ -269,3 +304,124 @@ async def fetch_full_resolution_photo(
             raise DriveAccessError(f"Failed downloading full-resolution file ({resp.status_code}).")
         mime = resp.headers.get("content-type", "image/jpeg")
         return resp.content, mime
+
+    if client is not None:
+        return await _fetch(client)
+    async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as own_client:
+        return await _fetch(own_client)
+
+
+async def create_drive_folder(
+    client: httpx.AsyncClient,
+    oauth_token: str,
+    folder_name: str,
+    make_public: bool = True,
+) -> tuple[str, str]:
+    """Create a Google Drive folder in the user's Drive and return (folder_id, share_url)."""
+    headers = {"Authorization": f"Bearer {oauth_token}"}
+    resp = await _drive_request_with_retry(
+        client,
+        "POST",
+        DRIVE_API_BASE,
+        params={"fields": "id,webViewLink", "supportsAllDrives": "true"},
+        headers=headers,
+        json_body={"name": folder_name.strip() or "MomentMatch Photos", "mimeType": FOLDER_MIME},
+    )
+    if resp.status_code in (401, 403):
+        raise DriveAccessError(
+            "Google sign-in expired or lacks Drive permission. Please sign in with Google again."
+        )
+    if resp.status_code >= 400:
+        raise DriveAccessError(f"Could not create Drive folder ({resp.status_code}): {resp.text[:200]}")
+
+    data = resp.json()
+    folder_id = data["id"]
+    if make_public:
+        await _drive_request_with_retry(
+            client,
+            "POST",
+            f"{DRIVE_API_BASE}/{folder_id}/permissions",
+            params={"supportsAllDrives": "true"},
+            headers=headers,
+            json_body={"role": "reader", "type": "anyone"},
+        )
+    share_url = data.get("webViewLink") or f"https://drive.google.com/drive/folders/{folder_id}"
+    return folder_id, share_url
+
+
+async def _upload_bytes_to_drive_folder(
+    client: httpx.AsyncClient,
+    oauth_token: str,
+    dest_folder_id: str,
+    file_name: str,
+    mime_type: str,
+    raw: bytes,
+) -> bool:
+    boundary = f"momentmatch_{uuid.uuid4().hex}"
+    metadata = json.dumps({"name": file_name, "parents": [dest_folder_id]}).encode("utf-8")
+    body = (
+        f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8")
+        + metadata
+        + f"\r\n--{boundary}\r\nContent-Type: {mime_type or 'image/jpeg'}\r\n\r\n".encode("utf-8")
+        + raw
+        + f"\r\n--{boundary}--\r\n".encode("utf-8")
+    )
+    resp = await _drive_request_with_retry(
+        client,
+        "POST",
+        DRIVE_UPLOAD_BASE,
+        params={"uploadType": "multipart", "supportsAllDrives": "true"},
+        headers={
+            "Authorization": f"Bearer {oauth_token}",
+            "Content-Type": f"multipart/related; boundary={boundary}",
+        },
+        content=body,
+    )
+    return resp.status_code in (200, 201)
+
+
+async def copy_or_upload_to_drive_folder(
+    client: httpx.AsyncClient,
+    oauth_token: str,
+    dest_folder_id: str,
+    file_id: str,
+    file_name: str,
+    mime_type: str,
+    local_path: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> bool:
+    """Server-side copy a Drive photo into dest_folder_id, falling back to upload if needed."""
+    headers = {"Authorization": f"Bearer {oauth_token}"}
+    if not local_path:
+        resp = await _drive_request_with_retry(
+            client,
+            "POST",
+            f"{DRIVE_API_BASE}/{file_id}/copy",
+            params={"supportsAllDrives": "true", "fields": "id"},
+            headers=headers,
+            json_body={"name": file_name, "parents": [dest_folder_id]},
+        )
+        if resp.status_code in (200, 201):
+            return True
+        if resp.status_code == 401:
+            raise DriveAccessError("Google sign-in expired. Please sign in again.")
+
+    try:
+        raw, fetched_mime = await fetch_full_resolution_photo(
+            file_id=file_id,
+            local_path=local_path,
+            api_key=api_key,
+            oauth_token=oauth_token,
+            client=client,
+        )
+    except DriveAccessError:
+        return False
+
+    return await _upload_bytes_to_drive_folder(
+        client,
+        oauth_token,
+        dest_folder_id,
+        file_name,
+        fetched_mime or mime_type,
+        raw,
+    )

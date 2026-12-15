@@ -61,14 +61,34 @@ class RequeryRequest(BaseModel):
 
 
 class PhotoMarkRequest(BaseModel):
-    file_ids: list[str] = Field(min_length=1, max_length=500)
+    file_ids: list[str] = Field(min_length=1, max_length=5000)
     is_favorite: Optional[bool] = None
     is_saved: Optional[bool] = None
 
 
 class ZipDownloadRequest(BaseModel):
-    file_ids: list[str] = Field(min_length=1, max_length=500)
+    file_ids: list[str] = Field(min_length=1, max_length=5000)
     oauth_token: Optional[str] = None
+
+
+class DriveExportRequest(BaseModel):
+    file_ids: list[str] = Field(min_length=1, max_length=5000)
+    oauth_token: str = Field(min_length=10)
+    folder_name: str = "MomentMatch Photos"
+    make_public: bool = True
+
+
+class DriveExportStatus(BaseModel):
+    export_id: str
+    status: str  # "running" | "completed" | "failed"
+    folder_id: str = ""
+    folder_url: str = ""
+    folder_name: str = ""
+    total: int = 0
+    copied: int = 0
+    failed: int = 0
+    message: str = ""
+    error: Optional[str] = None
 
 
 class RecentScanSummary(BaseModel):

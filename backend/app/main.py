@@ -8,20 +8,24 @@ import io
 import mimetypes
 import os
 from pathlib import Path
+import tempfile
 from typing import Optional
 import uuid
 import zipfile
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 import httpx
 import numpy as np
 
 from .config import SensitivityMode, get_sensitivity_thresholds, settings
 from .drive_client import (
     DriveAccessError,
+    copy_or_upload_to_drive_folder,
+    create_drive_folder,
     extract_source_id,
     fetch_full_resolution_photo,
     fetch_photo_scan_bytes,
@@ -30,6 +34,8 @@ from .drive_client import (
 )
 from .face_engine import FaceEngine, NoFaceFoundError, make_jpeg_thumbnail
 from .models import (
+    DriveExportRequest,
+    DriveExportStatus,
     PhotoMarkRequest,
     ProfileSummary,
     RecentScanSummary,
@@ -55,8 +61,10 @@ engine = FaceEngine(
     min_face_px=settings.min_face_px,
     rec_model=settings.rec_model,
     ort_intra_threads=settings.ort_intra_threads,
+    det_size=settings.det_size,
 )
 _thumb_fetch_sem = asyncio.Semaphore(8)
+_drive_exports: dict[str, DriveExportStatus] = {}
 
 
 @asynccontextmanager
@@ -217,9 +225,10 @@ async def _run_scan_job(
                     async with cpu_sem:
                         def _run_ai_and_thumb():
                             det = engine.detect_and_embed(raw)
-                            thumb_bytes = make_jpeg_thumbnail(raw, max_px=settings.preview_thumb_max_px)
-                            if thumb_bytes:
-                                (folder_thumb_dir / f"{photo.file_id}.jpg").write_bytes(thumb_bytes)
+                            if settings.eager_thumbnails:
+                                thumb_bytes = make_jpeg_thumbnail(raw, max_px=settings.preview_thumb_max_px)
+                                if thumb_bytes:
+                                    (folder_thumb_dir / f"{photo.file_id}.jpg").write_bytes(thumb_bytes)
                             return det
 
                         detected = await asyncio.to_thread(_run_ai_and_thumb)
@@ -286,6 +295,7 @@ async def health():
     return {
         "status": "ok",
         "drive_api_key_configured": bool(settings.google_drive_api_key),
+        "google_oauth_client_id": settings.google_oauth_client_id,
         "ttl_days": settings.index_ttl_days,
     }
 
@@ -576,53 +586,193 @@ async def get_photo_thumbnail(
 
 @app.post("/api/photos/{folder_id}/zip")
 async def download_selected_zip(folder_id: str, body: ZipDownloadRequest):
-    """Bundle multiple matched full-resolution photos into a single ZIP download."""
-    sem = asyncio.Semaphore(6)
+    """Bundle multiple matched full-resolution photos into a single streamed ZIP download."""
+    sem = asyncio.Semaphore(4)
     api_key = settings.google_drive_api_key or None
 
-    async def fetch_one(fid: str) -> Optional[tuple[str, bytes]]:
-        row = store.get_photo_location(folder_id, fid)
-        if row is None:
-            return None
-        async with sem:
-            try:
-                raw, _ = await fetch_full_resolution_photo(
-                    file_id=fid,
-                    local_path=row["local_path"],
-                    api_key=api_key,
-                    oauth_token=body.oauth_token,
-                )
-                return row["name"], raw
-            except DriveAccessError:
-                return None
+    with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
+        tmp_path = tmp.name
 
-    results = await asyncio.gather(*(fetch_one(fid) for fid in body.file_ids))
-    files = [item for item in results if item is not None]
-    if not files:
+    seen_names: dict[str, int] = {}
+    saved_ids: list[str] = []
+    zip_lock = asyncio.Lock()
+
+    try:
+        limits = httpx.Limits(max_connections=8, max_keepalive_connections=4)
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True, limits=limits) as client:
+            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                async def fetch_and_write(fid: str) -> None:
+                    row = store.get_photo_location(folder_id, fid)
+                    if row is None:
+                        return
+                    async with sem:
+                        try:
+                            raw, _ = await fetch_full_resolution_photo(
+                                file_id=fid,
+                                local_path=row["local_path"],
+                                api_key=api_key,
+                                oauth_token=body.oauth_token,
+                                client=client,
+                            )
+                        except DriveAccessError:
+                            return
+                    async with zip_lock:
+                        orig_name = row["name"]
+                        count = seen_names.get(orig_name, 0)
+                        seen_names[orig_name] = count + 1
+                        if count == 0:
+                            arcname = orig_name
+                        else:
+                            stem, dot, ext = orig_name.rpartition(".")
+                            arcname = f"{stem}_{count}.{ext}" if dot else f"{orig_name}_{count}"
+                        zf.writestr(arcname, raw)
+                        saved_ids.append(fid)
+
+                await asyncio.gather(*(fetch_and_write(fid) for fid in body.file_ids))
+    except Exception:
+        Path(tmp_path).unlink(missing_ok=True)
+        raise
+
+    if not saved_ids:
+        Path(tmp_path).unlink(missing_ok=True)
         raise HTTPException(status_code=404, detail="No selected photos could be downloaded.")
 
-    saved_ids = [fid for fid, item in zip(body.file_ids, results) if item is not None]
-    if saved_ids:
-        store.update_photo_marks(folder_id, saved_ids, is_saved=True)
-
-    buf = io.BytesIO()
-    seen_names: dict[str, int] = {}
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for orig_name, data in files:
-            count = seen_names.get(orig_name, 0)
-            seen_names[orig_name] = count + 1
-            if count == 0:
-                arcname = orig_name
-            else:
-                stem, dot, ext = orig_name.rpartition(".")
-                arcname = f"{stem}_{count}.{ext}" if dot else f"{orig_name}_{count}"
-            zf.writestr(arcname, data)
-
-    return Response(
-        content=buf.getvalue(),
+    store.update_photo_marks(folder_id, saved_ids, is_saved=True)
+    return FileResponse(
+        path=tmp_path,
         media_type="application/zip",
-        headers={"Content-Disposition": 'attachment; filename="momentmatch_photos.zip"'},
+        filename="momentmatch_photos.zip",
+        headers={
+            "X-MomentMatch-Copied": str(len(saved_ids)),
+            "X-MomentMatch-Total": str(len(body.file_ids)),
+        },
+        background=BackgroundTask(lambda p=tmp_path: Path(p).unlink(missing_ok=True)),
     )
+
+
+async def _run_drive_export_job(
+    export_id: str,
+    folder_id: str,
+    file_ids: list[str],
+    dest_folder_id: str,
+    oauth_token: str,
+) -> None:
+    status_obj = _drive_exports[export_id]
+    api_key = settings.google_drive_api_key or None
+    sem = asyncio.Semaphore(5)
+    lock = asyncio.Lock()
+    copied_ids: list[str] = []
+
+    try:
+        limits = httpx.Limits(max_connections=10, max_keepalive_connections=6)
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True, limits=limits) as client:
+            async def copy_one(fid: str) -> None:
+                row = store.get_photo_location(folder_id, fid)
+                if row is None:
+                    async with lock:
+                        status_obj.failed += 1
+                    return
+                ok = False
+                try:
+                    async with sem:
+                        ok = await copy_or_upload_to_drive_folder(
+                            client=client,
+                            oauth_token=oauth_token,
+                            dest_folder_id=dest_folder_id,
+                            file_id=fid,
+                            file_name=row["name"],
+                            mime_type=row["mime_type"] or "image/jpeg",
+                            local_path=row["local_path"],
+                            api_key=api_key,
+                        )
+                except DriveAccessError as exc:
+                    async with lock:
+                        status_obj.error = str(exc)
+                    ok = False
+                except Exception:
+                    ok = False
+
+                async with lock:
+                    if ok:
+                        status_obj.copied += 1
+                        copied_ids.append(fid)
+                    else:
+                        status_obj.failed += 1
+                    done = status_obj.copied + status_obj.failed
+                    status_obj.message = f"Saved {status_obj.copied} / {status_obj.total} photos to your Google Drive..."
+                    if done % 10 == 0:
+                        await asyncio.sleep(0)
+
+            await asyncio.gather(*(copy_one(fid) for fid in file_ids))
+
+        if copied_ids:
+            store.update_photo_marks(folder_id, copied_ids, is_saved=True)
+
+        status_obj.status = "completed" if status_obj.copied > 0 else "failed"
+        if status_obj.copied > 0:
+            status_obj.message = (
+                f"Done! {status_obj.copied} photos saved to your Google Drive folder."
+                if status_obj.failed == 0
+                else f"Saved {status_obj.copied} of {status_obj.total} photos ({status_obj.failed} failed)."
+            )
+        else:
+            status_obj.error = status_obj.error or "Could not save photos to Google Drive."
+            status_obj.message = "Google Drive export failed."
+    except Exception as exc:
+        status_obj.status = "failed"
+        status_obj.error = str(exc)
+        status_obj.message = "Google Drive export failed."
+
+
+@app.post("/api/photos/{folder_id}/drive-export", response_model=DriveExportStatus)
+async def start_drive_export(
+    folder_id: str,
+    body: DriveExportRequest,
+    background_tasks: BackgroundTasks,
+):
+    """Create a folder in the user's Google Drive and copy selected matched photos into it."""
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+        try:
+            dest_folder_id, folder_url = await create_drive_folder(
+                client=client,
+                oauth_token=body.oauth_token,
+                folder_name=body.folder_name,
+                make_public=body.make_public,
+            )
+        except DriveAccessError as exc:
+            status_code = 401 if "expired" in str(exc).lower() or "sign in" in str(exc).lower() else 400
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+    export_id = uuid.uuid4().hex[:16]
+    status_obj = DriveExportStatus(
+        export_id=export_id,
+        status="running",
+        folder_id=dest_folder_id,
+        folder_url=folder_url,
+        folder_name=body.folder_name.strip() or "MomentMatch Photos",
+        total=len(body.file_ids),
+        copied=0,
+        failed=0,
+        message=f"Creating folder and saving {len(body.file_ids)} photos to Google Drive...",
+    )
+    _drive_exports[export_id] = status_obj
+    background_tasks.add_task(
+        _run_drive_export_job,
+        export_id,
+        folder_id,
+        body.file_ids,
+        dest_folder_id,
+        body.oauth_token,
+    )
+    return status_obj
+
+
+@app.get("/api/drive-exports/{export_id}", response_model=DriveExportStatus)
+async def get_drive_export_status(export_id: str):
+    status_obj = _drive_exports.get(export_id)
+    if status_obj is None:
+        raise HTTPException(status_code=404, detail="Drive export job not found.")
+    return status_obj
 
 
 @app.get("/api/photos/{folder_id}/{file_id}/download")
