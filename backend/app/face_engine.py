@@ -174,6 +174,9 @@ class FaceEngine:
             sess_opts.log_severity_level = 3
             sess_opts.intra_op_num_threads = self.ort_intra_threads
             sess_opts.inter_op_num_threads = 1
+            if self.ort_intra_threads <= 1:
+                sess_opts.enable_cpu_mem_arena = False
+                sess_opts.enable_mem_pattern = False
             try:
                 self._det_sess = ort.InferenceSession(str(det_path), sess_options=sess_opts, providers=det_providers)
                 self._rec_sess = ort.InferenceSession(str(rec_path), sess_options=sess_opts, providers=rec_providers)

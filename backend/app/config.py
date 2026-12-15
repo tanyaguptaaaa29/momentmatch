@@ -21,6 +21,20 @@ SENSITIVITY_THRESHOLDS: dict[SensitivityMode, float] = {
     SensitivityMode.BROAD: 0.28,
 }
 
+# MobileFaceNet (w600k_mbf.onnx) scores unrelated faces ~0.04-0.05 higher than ResNet-50.
+MBF_SENSITIVITY_THRESHOLDS: dict[SensitivityMode, float] = {
+    SensitivityMode.STRICT: 0.48,
+    SensitivityMode.BALANCED: 0.41,
+    SensitivityMode.BROAD: 0.33,
+}
+
+
+def get_sensitivity_thresholds(rec_model: str) -> dict[SensitivityMode, float]:
+    """Return threshold presets calibrated for the active ArcFace backbone."""
+    if rec_model == "w600k_mbf.onnx":
+        return MBF_SENSITIVITY_THRESHOLDS
+    return SENSITIVITY_THRESHOLDS
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -34,6 +48,7 @@ class Settings(BaseSettings):
     web_dir: Path = BACKEND_ROOT / "web"
     index_ttl_days: int = 7
     max_scan_concurrency: int = 20
+    max_cpu_concurrency: int = 0
     thumbnail_size: int = 640
     preview_thumb_max_px: int = 560
     min_det_score: float = 0.50

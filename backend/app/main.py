@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import io
+import mimetypes
 import os
 from pathlib import Path
 from typing import Optional
@@ -18,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 import httpx
 import numpy as np
 
-from .config import SensitivityMode, settings
+from .config import SensitivityMode, get_sensitivity_thresholds, settings
 from .drive_client import (
     DriveAccessError,
     extract_source_id,
@@ -40,10 +41,13 @@ from .models import (
 )
 from .store import EventVectorStore
 
+mimetypes.add_type("font/ttf", ".ttf")
+
 store = EventVectorStore(
     settings.db_path,
     ttl_days=settings.index_ttl_days,
     thumbs_dir=settings.thumbs_dir,
+    thresholds=get_sensitivity_thresholds(settings.rec_model),
 )
 engine = FaceEngine(
     models_dir=settings.models_dir,
@@ -187,22 +191,29 @@ async def _run_scan_job(
             message=f"Found {total} photos. Detecting faces...",
         )
 
-        net_sem = asyncio.Semaphore(settings.max_scan_concurrency)
-        cpu_sem = asyncio.Semaphore(max(3, min(4, os.cpu_count() or 4)))
+        cpu_limit = (
+            settings.max_cpu_concurrency
+            if settings.max_cpu_concurrency > 0
+            else max(2, min(4, os.cpu_count() or 2))
+        )
+        cpu_sem = asyncio.Semaphore(cpu_limit)
         folder_thumb_dir = (store.thumbs_dir or settings.thumbs_dir) / resolved_id
         folder_thumb_dir.mkdir(parents=True, exist_ok=True)
         scanned = 0
         total_faces = 0
         progress_lock = asyncio.Lock()
 
-        limits = httpx.Limits(max_connections=settings.max_scan_concurrency + 6, max_keepalive_connections=20)
+        photo_queue: asyncio.Queue = asyncio.Queue()
+        for photo in photos:
+            photo_queue.put_nowait(photo)
+
+        limits = httpx.Limits(max_connections=settings.max_scan_concurrency + 4, max_keepalive_connections=10)
         async with httpx.AsyncClient(timeout=25.0, follow_redirects=True, limits=limits) as client:
             async def process_one(photo):
                 nonlocal scanned, total_faces
                 faces: list[tuple[float, np.ndarray]] = []
                 try:
-                    async with net_sem:
-                        raw = await fetch_photo_scan_bytes(client, photo, api_key=api_key, oauth_token=oauth_token)
+                    raw = await fetch_photo_scan_bytes(client, photo, api_key=api_key, oauth_token=oauth_token)
                     async with cpu_sem:
                         def _run_ai_and_thumb():
                             det = engine.detect_and_embed(raw)
@@ -240,8 +251,21 @@ async def _run_scan_job(
                             indexed_faces=total_faces,
                             message=f"Scanned {scanned} / {total} photos ({total_faces} faces indexed)...",
                         )
+                await asyncio.sleep(0.01)
 
-            await asyncio.gather(*(process_one(p) for p in photos))
+            async def worker():
+                while True:
+                    try:
+                        item = photo_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    try:
+                        await process_one(item)
+                    finally:
+                        photo_queue.task_done()
+
+            worker_count = max(1, min(settings.max_scan_concurrency, total))
+            await asyncio.gather(*(worker() for _ in range(worker_count)))
 
         store.mark_folder_completed(resolved_id, total_faces)
         store.update_job(

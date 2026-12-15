@@ -26,10 +26,17 @@ def _iso(dt: datetime) -> str:
 class EventVectorStore:
     """Stores event photo metadata, per-face 512-d embeddings, named profiles, marks, and active scan jobs."""
 
-    def __init__(self, db_path: Path, ttl_days: int = 7, thumbs_dir: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        ttl_days: int = 7,
+        thumbs_dir: Optional[Path] = None,
+        thresholds: Optional[dict[SensitivityMode, float]] = None,
+    ) -> None:
         self.db_path = db_path
         self.ttl_days = ttl_days
         self.thumbs_dir = thumbs_dir
+        self.thresholds = thresholds or SENSITIVITY_THRESHOLDS
         self._lock = threading.RLock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.profiles_dir.mkdir(parents=True, exist_ok=True)
@@ -467,7 +474,7 @@ class EventVectorStore:
         partner_embedding: Optional[np.ndarray] = None,
     ) -> list[MatchedPhoto]:
         """Vectorized cosine-similarity match grouped by photo, optionally requiring a partner face too."""
-        threshold = SENSITIVITY_THRESHOLDS[sensitivity]
+        threshold = self.thresholds[sensitivity]
         q = query_embedding.astype(np.float32)
         norm = float(np.linalg.norm(q))
         if norm == 0.0:

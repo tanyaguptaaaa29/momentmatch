@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Alert,
   FlatList,
   Image,
   Platform,
@@ -15,6 +14,7 @@ import {
 } from "react-native";
 import * as Clipboard from "expo-clipboard";
 import { Ionicons } from "@expo/vector-icons";
+import { showAlert } from "../utils/alerts";
 import {
   buildThumbnailUrl,
   downloadSelectedAsZip,
@@ -258,7 +258,7 @@ export const GalleryScreen: React.FC<Props> = ({
       setPreviewIdx(null);
       setChapter("ALL");
     } catch (err: any) {
-      Alert.alert("Update Failed", err?.message || "Could not refresh matches.");
+      showAlert("Update Failed", err?.message || "Could not refresh matches.");
     } finally {
       setRequerying(false);
     }
@@ -294,10 +294,10 @@ export const GalleryScreen: React.FC<Props> = ({
       await savePhotoToGallery(photo, oauthToken);
       markPhotosSaved([photo.file_id]);
       if (Platform.OS !== "web") {
-        Alert.alert("Saved", `${photo.name} saved to your device.`);
+        showAlert("Saved", `${photo.name} saved to your device.`);
       }
     } catch (err: any) {
-      Alert.alert("Download Failed", err?.message || "Could not save this photo.");
+      showAlert("Download Failed", err?.message || "Could not save this photo.");
     }
   };
 
@@ -329,14 +329,14 @@ export const GalleryScreen: React.FC<Props> = ({
       if (savedOk.length > 0) {
         markPhotosSaved(savedOk);
       }
-      Alert.alert(
+      showAlert(
         "Download Complete",
         failed === 0
           ? `Saved all ${savedOk.length} HD photos to your phone gallery.`
           : `Saved ${savedOk.length} photos (${failed} failed).`
       );
     } catch (err: any) {
-      Alert.alert("Download Failed", err?.message || "Could not download selected photos.");
+      showAlert("Download Failed", err?.message || "Could not download selected photos.");
     } finally {
       setSavingBatch(false);
       setSaveProgress("");
@@ -350,7 +350,7 @@ export const GalleryScreen: React.FC<Props> = ({
       `The album is already cached — open MomentMatch, paste the link and upload 1 selfie to get yours before it expires.${linkLine}`;
     if (Platform.OS === "web") {
       await Clipboard.setStringAsync(text);
-      Alert.alert("Invite Copied!", "Paste this message straight into your Family / Friends WhatsApp group.");
+      showAlert("Invite Copied!", "Paste this message straight into your Family / Friends WhatsApp group.");
       return;
     }
     try {

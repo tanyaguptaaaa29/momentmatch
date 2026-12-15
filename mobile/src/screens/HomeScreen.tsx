@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
   ActivityIndicator,
-  Alert,
   Image,
   Pressable,
   ScrollView,
@@ -14,6 +13,7 @@ import * as Clipboard from "expo-clipboard";
 import * as ImagePicker from "expo-image-picker";
 import { Ionicons } from "@expo/vector-icons";
 import { deleteProfile, fetchProfiles, fetchRecentScans, saveNamedProfile } from "../api/client";
+import { showAlert } from "../utils/alerts";
 import { EventBackdrop } from "../components/EventBackdrop";
 import { SensitivitySelector } from "../components/SensitivitySelector";
 import { EVENT_THEME_LIST, EventTheme, EventThemeId } from "../theme/eventThemes";
@@ -57,6 +57,7 @@ export const HomeScreen: React.FC<Props> = ({
   const [savingProfile, setSavingProfile] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   const [recentScans, setRecentScans] = useState<RecentScanSummary[]>([]);
   const [openingJobId, setOpeningJobId] = useState<string | null>(null);
 
@@ -93,15 +94,16 @@ export const HomeScreen: React.FC<Props> = ({
     const text = await Clipboard.getStringAsync();
     if (text) {
       setDriveUrl(text.trim());
+      setFormError(null);
     } else {
-      Alert.alert("Clipboard Empty", "Copy a Google Drive folder link first, then tap Paste.");
+      showAlert("Clipboard Empty", "Copy a Google Drive folder link first, then tap Paste.");
     }
   };
 
   const pickFromGallery = async () => {
     const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (!perm.granted) {
-      Alert.alert("Permission Required", "Allow photo library access to pick a selfie.");
+      showAlert("Permission Required", "Allow photo library access to pick a selfie.");
       return;
     }
     const result = await ImagePicker.launchImageLibraryAsync({
@@ -117,13 +119,14 @@ export const HomeScreen: React.FC<Props> = ({
         mimeType: a.mimeType,
       }));
       setSelfies((prev) => [...prev, ...added].slice(0, 3));
+      setFormError(null);
     }
   };
 
   const takeSelfie = async () => {
     const perm = await ImagePicker.requestCameraPermissionsAsync();
     if (!perm.granted) {
-      Alert.alert("Camera Permission", "Allow camera access to snap a quick selfie.");
+      showAlert("Camera Permission", "Allow camera access to snap a quick selfie.");
       return;
     }
     const result = await ImagePicker.launchCameraAsync({
@@ -133,6 +136,7 @@ export const HomeScreen: React.FC<Props> = ({
     if (!result.canceled && result.assets.length > 0) {
       const a = result.assets[0];
       setSelfies((prev) => [...prev, { uri: a.uri, fileName: a.fileName, mimeType: a.mimeType }].slice(0, 3));
+      setFormError(null);
     }
   };
 
@@ -142,10 +146,11 @@ export const HomeScreen: React.FC<Props> = ({
 
   const handleSavePersonOnly = async () => {
     if (selfies.length === 0) {
-      Alert.alert("Selfie Needed", "Pick or snap 1–3 clear photos of this person first.");
+      showAlert("Selfie Needed", "Pick or snap 1–3 clear photos of this person first.");
       return;
     }
     setSavingProfile(true);
+    setFormError(null);
     try {
       const created = await saveNamedProfile({
         backendUrl,
@@ -159,7 +164,9 @@ export const HomeScreen: React.FC<Props> = ({
       setPersonName("");
       setAddingNewPerson(false);
     } catch (err: any) {
-      Alert.alert("Could Not Save Person", err?.message || "No clear face found in that photo.");
+      const msg = err?.message || "No clear face found in that photo.";
+      setFormError(msg);
+      showAlert("Could Not Save Person", msg);
     } finally {
       setSavingProfile(false);
     }
@@ -179,12 +186,17 @@ export const HomeScreen: React.FC<Props> = ({
   };
 
   const handleStart = async () => {
+    setFormError(null);
     if (!driveUrl.trim()) {
-      Alert.alert("Drive Link Needed", "Paste the wedding or event Google Drive folder link.");
+      const msg = "Paste the wedding or event Google Drive folder link.";
+      setFormError(msg);
+      showAlert("Drive Link Needed", msg);
       return;
     }
     if (selfies.length === 0 && !activeProfile) {
-      Alert.alert("Selfie Needed", "Upload or take at least 1 clear photo of your face.");
+      const msg = "Upload or take at least 1 clear photo of your face.";
+      setFormError(msg);
+      showAlert("Selfie Needed", msg);
       return;
     }
     setSubmitting(true);
@@ -198,7 +210,9 @@ export const HomeScreen: React.FC<Props> = ({
         selfies,
       });
     } catch (err: any) {
-      Alert.alert("Could Not Start Scan", err?.message || "Please verify your link and backend server.");
+      const msg = err?.message || "Please verify your link and backend server.";
+      setFormError(msg);
+      showAlert("Could Not Start Scan", msg);
     } finally {
       setSubmitting(false);
     }
@@ -209,7 +223,9 @@ export const HomeScreen: React.FC<Props> = ({
     try {
       await onOpenRecentJob(jobId);
     } catch (err: any) {
-      Alert.alert("Could Not Open Scan", err?.message || "Scan may have expired.");
+      const msg = err?.message || "Scan may have expired.";
+      setFormError(msg);
+      showAlert("Could Not Open Scan", msg);
     } finally {
       setOpeningJobId(null);
     }
@@ -513,6 +529,13 @@ export const HomeScreen: React.FC<Props> = ({
             </View>
           )}
 
+          {formError && (
+            <View style={styles.errorBanner}>
+              <Ionicons name="alert-circle" size={18} color="#B91C1C" />
+              <Text style={styles.errorBannerText}>{formError}</Text>
+            </View>
+          )}
+
           <Pressable
             onPress={handleStart}
             disabled={submitting}
@@ -709,5 +732,18 @@ const styles = StyleSheet.create({
   cta: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, borderRadius: 16, paddingVertical: 16, marginTop: 4, shadowOpacity: 0.28, shadowRadius: 12, shadowOffset: { width: 0, height: 5 }, elevation: 4 },
   ctaDisabled: { opacity: 0.65 },
   ctaText: { color: "#FFFFFF", fontSize: 16, fontWeight: "800" },
+  errorBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#FEF2F2",
+    borderColor: "#FCA5A5",
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 10,
+  },
+  errorBannerText: { flex: 1, color: "#991B1B", fontSize: 13, fontWeight: "600", lineHeight: 18 },
   privacyNote: { textAlign: "center", fontSize: 12, color: "#71717A", marginTop: 12, lineHeight: 17 },
 });

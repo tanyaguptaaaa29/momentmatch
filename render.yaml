@@ -12,6 +12,8 @@ services:
         value: w600k_mbf.onnx
       - key: MAX_SCAN_CONCURRENCY
         value: "4"
+      - key: MAX_CPU_CONCURRENCY
+        value: "1"
       - key: ORT_INTRA_THREADS
         value: "1"
       - key: ALLOW_LOCAL_FOLDERS
