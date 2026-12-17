@@ -10,6 +10,7 @@ import {
   Share,
   StyleSheet,
   Text,
+  TextInput,
   useWindowDimensions,
   View,
 } from "react-native";
@@ -20,7 +21,10 @@ import { requestGoogleDriveAccessToken } from "../utils/googleAuth";
 import {
   buildThumbnailUrl,
   downloadSelectedAsZip,
+  fetchCoStars,
   fetchProfiles,
+  fetchTopPicks,
+  focusOnPerson,
   getDriveExportStatus,
   getScanStatus,
   requeryScan,
@@ -33,8 +37,17 @@ import { EventBackdrop } from "../components/EventBackdrop";
 import { MemoryReelModal } from "../components/MemoryReelModal";
 import { PhotoPreviewModal } from "../components/PhotoPreviewModal";
 import { SensitivitySelector } from "../components/SensitivitySelector";
-import { EventTheme } from "../theme/eventThemes";
-import { DriveExportStatus, MatchedPhoto, ProfileSummary, ScanStatusResponse, SensitivityMode } from "../types";
+import { DISPLAY_SERIF_FONT, EventTheme } from "../theme/eventThemes";
+import {
+  CoStarSummary,
+  DriveExportStatus,
+  FocusPersonMode,
+  MatchedPhoto,
+  ProfileSummary,
+  ScanStatusResponse,
+  SensitivityMode,
+  TopPickMode,
+} from "../types";
 
 type FilterTab = "all" | "solo" | "group" | "favorites";
 
@@ -74,7 +87,12 @@ const PhotoTile: React.FC<TileProps> = React.memo(
             : onPress
         }
         onLongPress={onToggleSelect}
-        style={[styles.tile, { width: size, height: size }, selected && { borderColor: accent }]}
+        style={({ pressed }) => [
+          styles.tile,
+          { width: size, height: size },
+          selected && { borderColor: accent },
+          pressed && { opacity: 0.9, transform: [{ scale: 0.98 }] },
+        ]}
       >
         {!failed ? (
           <Image
@@ -106,6 +124,12 @@ const PhotoTile: React.FC<TileProps> = React.memo(
           <View style={styles.confBadge}>
             <Text style={styles.confText}>{item.confidence_pct}%</Text>
           </View>
+          {item.is_group_photo && (
+            <View style={styles.groupMini}>
+              <Ionicons name="people" size={10} color="#FFFFFF" />
+              <Text style={styles.groupMiniText}>{item.face_count}</Text>
+            </View>
+          )}
           {item.is_saved && (
             <View style={styles.savedMini}>
               <Ionicons name="checkmark" size={11} color="#FFFFFF" />
@@ -184,11 +208,31 @@ export const GalleryScreen: React.FC<Props> = ({
   const [savingBatch, setSavingBatch] = useState(false);
   const [saveProgress, setSaveProgress] = useState("");
   const [driveExport, setDriveExport] = useState<DriveExportStatus | null>(null);
+  const [topPickMode, setTopPickMode] = useState<TopPickMode | null>(null);
+  const [topPickPhotos, setTopPickPhotos] = useState<MatchedPhoto[] | null>(null);
+  const [pickCountText, setPickCountText] = useState("10");
+  const [loadingTopPicks, setLoadingTopPicks] = useState(false);
+  const [coStars, setCoStars] = useState<CoStarSummary[]>([]);
+  const [activeCoStar, setActiveCoStar] = useState<CoStarSummary | null>(null);
+  const [coStarNameInput, setCoStarNameInput] = useState("");
   const confettiShownRef = useRef(false);
 
   useEffect(() => {
     fetchProfiles(backendUrl).then(setProfiles).catch(() => setProfiles([]));
   }, [backendUrl]);
+
+  useEffect(() => {
+    if (job.status !== "completed" || job.matches.length === 0) return;
+    let cancelled = false;
+    fetchCoStars(backendUrl, job.job_id, oauthToken)
+      .then((list) => {
+        if (!cancelled) setCoStars(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [backendUrl, job.job_id, job.status, job.profile_id, oauthToken]);
 
   useEffect(() => {
     if (job.status === "completed" && job.matches.length > 0 && !confettiShownRef.current) {
@@ -223,6 +267,9 @@ export const GalleryScreen: React.FC<Props> = ({
   }, [job.matches]);
 
   const filtered = useMemo(() => {
+    if (topPickPhotos !== null) {
+      return topPickPhotos;
+    }
     let list = job.matches;
     if (chapter !== "ALL") {
       list = list.filter((m) => getChapterName(m.folder_path) === chapter);
@@ -231,7 +278,72 @@ export const GalleryScreen: React.FC<Props> = ({
     if (tab === "group") return list.filter((m) => m.is_group_photo);
     if (tab === "favorites") return list.filter((m) => m.is_favorite);
     return list;
-  }, [job.matches, tab, chapter]);
+  }, [job.matches, tab, chapter, topPickPhotos]);
+
+  const parsedPickCount = Math.max(1, Math.min(100, parseInt(pickCountText, 10) || 10));
+
+  const reelTargets = useMemo(() => {
+    if (selectedIds.size > 0) {
+      const picked = filtered.filter((m) => selectedIds.has(m.file_id));
+      if (picked.length > 0) return picked;
+    }
+    if (topPickPhotos && topPickPhotos.length > 0) {
+      return topPickPhotos;
+    }
+    return filtered.slice(0, Math.min(20, parsedPickCount));
+  }, [filtered, selectedIds, topPickPhotos, parsedPickCount]);
+
+  const handleSelectTopPicks = async (mode: TopPickMode, overrideCount?: number, forceApply = false) => {
+    const count = overrideCount ?? parsedPickCount;
+    if (!forceApply && topPickMode === mode && overrideCount === undefined) {
+      setTopPickMode(null);
+      setTopPickPhotos(null);
+      setSelectedIds(new Set());
+      return;
+    }
+    setLoadingTopPicks(true);
+    try {
+      const picks = await fetchTopPicks(backendUrl, job.job_id, mode, count);
+      if (picks.length === 0) {
+        showAlert("No Picks Yet", "No matching photos found for that selection filter.");
+        return;
+      }
+      setTopPickMode(mode);
+      setTopPickPhotos(picks);
+      setSelectedIds(new Set(picks.map((p) => p.file_id)));
+    } catch (err: any) {
+      showAlert("Best Picks Failed", err?.message || "Could not curate best photos.");
+    } finally {
+      setLoadingTopPicks(false);
+    }
+  };
+
+  const handleFocusPerson = async (faceKey: string, mode: FocusPersonMode, name?: string) => {
+    setRequerying(true);
+    try {
+      const res = await focusOnPerson({
+        backendUrl,
+        jobId: job.job_id,
+        faceKey,
+        mode,
+        name,
+      });
+      onUpdateJob(res.job);
+      const updatedProfiles = await fetchProfiles(backendUrl);
+      setProfiles(updatedProfiles);
+      setSelectedIds(new Set());
+      setPreviewIdx(null);
+      setChapter("ALL");
+      setTopPickMode(null);
+      setTopPickPhotos(null);
+      setActiveCoStar(null);
+      setCoStarNameInput("");
+    } catch (err: any) {
+      showAlert("Could Not Switch Face", err?.message || "Failed filtering photos for that face.");
+    } finally {
+      setRequerying(false);
+    }
+  };
 
   const activeProfile = profiles.find((p) => p.profile_id === job.profile_id) || profiles[0] || null;
   const otherProfiles = profiles.filter((p) => p.profile_id !== activeProfile?.profile_id);
@@ -266,6 +378,8 @@ export const GalleryScreen: React.FC<Props> = ({
       setSelectedIds(new Set());
       setPreviewIdx(null);
       setChapter("ALL");
+      setTopPickMode(null);
+      setTopPickPhotos(null);
     } catch (err: any) {
       showAlert("Update Failed", err?.message || "Could not refresh matches.");
     } finally {
@@ -537,11 +651,15 @@ export const GalleryScreen: React.FC<Props> = ({
                 ["favorites", `Favs (${job.favorite_count})`],
               ] as [FilterTab, string][]
             ).map(([key, label]) => {
-              const active = tab === key;
+              const active = topPickPhotos === null && tab === key;
               return (
                 <Pressable
                   key={key}
-                  onPress={() => setTab(key)}
+                  onPress={() => {
+                    setTopPickMode(null);
+                    setTopPickPhotos(null);
+                    setTab(key);
+                  }}
                   style={[styles.tab, active && { backgroundColor: theme.gold }]}
                 >
                   <Text style={[styles.tabText, active && { color: "#18181B" }]}>{label}</Text>
@@ -549,6 +667,141 @@ export const GalleryScreen: React.FC<Props> = ({
               );
             })}
           </View>
+
+          {coStars.length > 0 && (
+            <View style={{ marginTop: 12 }}>
+              <Text style={styles.coStarHeading}>Faces Found With You (Tap Any Face):</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.coStarRow}>
+                {coStars.map((cs) => {
+                  const isOpen = activeCoStar?.face_key === cs.face_key;
+                  const label = cs.name || `${cs.together_count} with you`;
+                  return (
+                    <Pressable
+                      key={cs.face_key}
+                      onPress={() => {
+                        if (isOpen) {
+                          setActiveCoStar(null);
+                        } else {
+                          setActiveCoStar(cs);
+                          setCoStarNameInput(cs.name || "");
+                        }
+                      }}
+                      style={styles.coStarStoryItem}
+                    >
+                      <View
+                        style={[
+                          styles.coStarRing,
+                          { borderColor: isOpen ? "#38BDF8" : theme.gold },
+                          isOpen && { transform: [{ scale: 1.07 }] },
+                        ]}
+                      >
+                        {cs.avatar_data_url ? (
+                          <Image source={{ uri: cs.avatar_data_url }} style={styles.coStarAvatar} />
+                        ) : (
+                          <Ionicons name="person-circle" size={34} color="#FDE047" />
+                        )}
+                        <View style={[styles.coStarCountBadge, { backgroundColor: theme.accent }]}>
+                          <Text style={styles.coStarCountBadgeText}>{cs.total_count}</Text>
+                        </View>
+                      </View>
+                      <Text style={styles.coStarText} numberOfLines={1}>
+                        {label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+              {activeCoStar && (
+                <View style={styles.coStarDrawer}>
+                  <TextInput
+                    value={coStarNameInput}
+                    onChangeText={setCoStarNameInput}
+                    placeholder="Name this person (e.g. Sister)"
+                    placeholderTextColor="rgba(255,255,255,0.55)"
+                    style={styles.coStarInput}
+                  />
+                  <Pressable
+                    onPress={() => handleFocusPerson(activeCoStar.face_key, "person_all", coStarNameInput)}
+                    style={[styles.coStarActionBtn, { backgroundColor: "#E11D48" }]}
+                  >
+                    <Text style={styles.coStarActionText}>All Her/His ({activeCoStar.total_count})</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => handleFocusPerson(activeCoStar.face_key, "together", coStarNameInput)}
+                    style={[styles.coStarActionBtn, { backgroundColor: "#7C3AED" }]}
+                  >
+                    <Text style={styles.coStarActionText}>Together ({activeCoStar.together_count})</Text>
+                  </Pressable>
+                </View>
+              )}
+            </View>
+          )}
+
+          {job.matches.length > 0 && (
+            <View style={{ marginTop: 10, gap: 6 }}>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.topPickRow}>
+                <Text style={styles.switcherLabel}>Pick Count:</Text>
+                {[5, 10, 15, 20].map((n) => {
+                  const active = parsedPickCount === n;
+                  return (
+                    <Pressable
+                      key={n}
+                      onPress={() => {
+                        setPickCountText(String(n));
+                        if (topPickMode) {
+                          handleSelectTopPicks(topPickMode, n, true);
+                        }
+                      }}
+                      style={[styles.countChip, active && { backgroundColor: "#FFFFFF", borderColor: "#FFFFFF" }]}
+                    >
+                      <Text style={[styles.countChipText, active && { color: "#18181B" }]}>{n}</Text>
+                    </Pressable>
+                  );
+                })}
+                <TextInput
+                  value={pickCountText}
+                  onChangeText={(txt) => setPickCountText(txt.replace(/[^0-9]/g, ""))}
+                  keyboardType="numeric"
+                  placeholder="N"
+                  placeholderTextColor="rgba(255,255,255,0.5)"
+                  style={styles.customCountInput}
+                />
+
+                {(
+                  [
+                    ["all", `Best ${parsedPickCount} Mix`],
+                    ["solo", `Best ${parsedPickCount} Solo`],
+                    ["group", job.partner_profile_id ? `Best ${parsedPickCount} Together` : `Best ${parsedPickCount} Group`],
+                  ] as [TopPickMode, string][]
+                ).map(([mode, label]) => {
+                  const active = topPickMode === mode;
+                  return (
+                    <Pressable
+                      key={mode}
+                      onPress={() => handleSelectTopPicks(mode)}
+                      disabled={loadingTopPicks}
+                      style={[
+                        styles.topPickPill,
+                        active && { backgroundColor: "#FDE047", borderColor: "#FDE047" },
+                      ]}
+                    >
+                      <Ionicons name="sparkles" size={12} color={active ? "#18181B" : "#FDE047"} />
+                      <Text style={[styles.topPickPillText, active && { color: "#18181B" }]}>{label}</Text>
+                    </Pressable>
+                  );
+                })}
+                {topPickPhotos !== null && (
+                  <Pressable
+                    onPress={() => setReelVisible(true)}
+                    style={[styles.topPickReelBtn, { backgroundColor: theme.accent }]}
+                  >
+                    <Ionicons name="film-outline" size={13} color="#FFFFFF" />
+                    <Text style={styles.topPickReelText}>Make MP4 Reel</Text>
+                  </Pressable>
+                )}
+              </ScrollView>
+            </View>
+          )}
 
           {chapters.length > 1 && (
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chapterRow}>
@@ -695,6 +948,17 @@ export const GalleryScreen: React.FC<Props> = ({
               )}
             </Pressable>
 
+            {selectedIds.size <= 25 && (
+              <Pressable
+                onPress={() => setReelVisible(true)}
+                disabled={savingBatch}
+                style={[styles.reelFooterBtn, { backgroundColor: theme.gold }]}
+              >
+                <Ionicons name="film-outline" size={18} color="#18181B" />
+                <Text style={styles.reelFooterText}>Reel</Text>
+              </Pressable>
+            )}
+
             <Pressable
               onPress={handleSaveSelected}
               disabled={savingBatch}
@@ -712,17 +976,22 @@ export const GalleryScreen: React.FC<Props> = ({
       <PhotoPreviewModal
         photos={filtered}
         index={previewIdx}
+        backendUrl={backendUrl}
+        jobId={job.job_id}
         oauthToken={oauthToken}
         selectedIds={selectedIds}
         onChangeIndex={setPreviewIdx}
         onToggleSelect={toggleSelect}
         onToggleFavorite={handleToggleFavorite}
         onSave={handleSaveOne}
+        onFocusPerson={handleFocusPerson}
       />
 
       <MemoryReelModal
         visible={reelVisible}
-        photos={filtered}
+        backendUrl={backendUrl}
+        jobId={job.job_id}
+        photos={reelTargets}
         theme={theme}
         profileLabel={activeProfile?.name || "Your"}
         oauthToken={oauthToken}
@@ -751,7 +1020,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  title: { fontSize: 18, fontWeight: "800", color: "#FFFFFF" },
+  title: { fontFamily: DISPLAY_SERIF_FONT, fontSize: 20, fontWeight: "800", color: "#FFFFFF" },
   subtitle: { fontSize: 11.5, color: "rgba(255,255,255,0.82)", marginTop: 1 },
   iconActionBtn: {
     flexDirection: "row",
@@ -790,6 +1059,102 @@ const styles = StyleSheet.create({
   tabs: { flexDirection: "row", gap: 6, marginTop: 10 },
   tab: { flex: 1, paddingVertical: 7, borderRadius: 10, backgroundColor: "rgba(255,255,255,0.12)", alignItems: "center" },
   tabText: { fontSize: 11.5, fontWeight: "700", color: "#F4F4F5" },
+  topPickRow: { flexDirection: "row", alignItems: "center", gap: 7 },
+  countChip: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.28)",
+    backgroundColor: "rgba(255,255,255,0.1)",
+  },
+  countChipText: { fontSize: 11.5, fontWeight: "700", color: "#FFFFFF" },
+  customCountInput: {
+    width: 42,
+    height: 28,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.3)",
+    backgroundColor: "rgba(255,255,255,0.12)",
+    color: "#FFFFFF",
+    textAlign: "center",
+    fontSize: 12,
+    fontWeight: "700",
+    paddingHorizontal: 4,
+  },
+  coStarHeading: { color: "rgba(255,255,255,0.82)", fontSize: 11, fontWeight: "700", marginBottom: 7 },
+  coStarRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingRight: 8 },
+  coStarStoryItem: { alignItems: "center", width: 64 },
+  coStarRing: {
+    width: 54,
+    height: 54,
+    borderRadius: 27,
+    borderWidth: 2.2,
+    padding: 2,
+    backgroundColor: "#18181B",
+    alignItems: "center",
+    justifyContent: "center",
+    position: "relative",
+  },
+  coStarAvatar: { width: "100%", height: "100%", borderRadius: 24, backgroundColor: "#27272A" },
+  coStarCountBadge: {
+    position: "absolute",
+    bottom: -3,
+    right: -4,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 8,
+    borderWidth: 1.5,
+    borderColor: "#FFFFFF",
+  },
+  coStarCountBadgeText: { color: "#FFFFFF", fontSize: 9.5, fontWeight: "800" },
+  coStarText: { color: "#FFFFFF", fontSize: 10.5, fontWeight: "700", marginTop: 5, textAlign: "center" },
+  coStarDrawer: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    marginTop: 7,
+    flexWrap: "wrap",
+  },
+  coStarInput: {
+    flex: 1,
+    minWidth: 150,
+    height: 32,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.28)",
+    backgroundColor: "rgba(0,0,0,0.25)",
+    color: "#FFFFFF",
+    paddingHorizontal: 10,
+    fontSize: 12,
+  },
+  coStarActionBtn: {
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 9,
+  },
+  coStarActionText: { color: "#FFFFFF", fontSize: 11.5, fontWeight: "800" },
+  topPickPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: "rgba(253,224,71,0.45)",
+    backgroundColor: "rgba(253,224,71,0.12)",
+  },
+  topPickPillText: { fontSize: 11.5, fontWeight: "700", color: "#FEF08A" },
+  topPickReelBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+  },
+  topPickReelText: { fontSize: 11.5, fontWeight: "800", color: "#FFFFFF" },
   chapterRow: { gap: 8, marginTop: 10 },
   chapterPill: {
     paddingHorizontal: 11,
@@ -814,6 +1179,16 @@ const styles = StyleSheet.create({
   bottomLeftRow: { position: "absolute", left: 6, bottom: 6, flexDirection: "row", alignItems: "center", gap: 4 },
   confBadge: { backgroundColor: "rgba(24,24,27,0.74)", paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 },
   confText: { color: "#FFFFFF", fontSize: 10.5, fontWeight: "700" },
+  groupMini: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+    backgroundColor: "rgba(124,58,237,0.82)",
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  groupMiniText: { color: "#FFFFFF", fontSize: 10, fontWeight: "700" },
   savedMini: { width: 18, height: 18, borderRadius: 9, backgroundColor: "#15803D", alignItems: "center", justifyContent: "center" },
   heartWrap: {
     position: "absolute",
@@ -833,6 +1208,8 @@ const styles = StyleSheet.create({
   footerBar: { position: "absolute", left: 0, right: 0, bottom: 0, padding: 14, backgroundColor: "rgba(255,255,255,0.96)", borderTopWidth: 1, borderTopColor: "#EFE9E6" },
   footerRow: { width: "100%", maxWidth: 640, alignSelf: "center", flexDirection: "row", gap: 10 },
   driveCta: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, paddingVertical: 15, paddingHorizontal: 14, borderRadius: 14 },
+  reelFooterBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5, paddingVertical: 15, paddingHorizontal: 14, borderRadius: 14 },
+  reelFooterText: { color: "#18181B", fontSize: 14.5, fontWeight: "800" },
   zipBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingVertical: 15, paddingHorizontal: 18, borderRadius: 14 },
   zipBtnText: { color: "#FFFFFF", fontSize: 14.5, fontWeight: "800" },
   driveBanner: {

@@ -92,3 +92,79 @@ export interface DriveExportStatus {
   message: string;
   error?: string | null;
 }
+
+export type TopPickMode = "all" | "solo" | "group";
+
+export type ReelTemplateId = "beat_drop" | "cinematic" | "speed_ramp" | "polaroid";
+
+export interface ReelAudioAsset {
+  name: string;
+  file?: File;
+}
+
+export interface ReelJobStatus {
+  reel_id: string;
+  status: "running" | "completed" | "failed";
+  template: ReelTemplateId;
+  total: number;
+  rendered: number;
+  progress_pct: number;
+  download_url: string;
+  message: string;
+  error?: string | null;
+}
+
+export interface NormalizedBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface DetectedFaceInfo {
+  face_key: string;
+  bbox: NormalizedBox;
+  avatar_data_url: string;
+  is_current_user: boolean;
+  matched_profile_id?: string | null;
+  matched_profile_name?: string | null;
+  match_count: number;
+}
+
+export interface PhotoFacesResponse {
+  file_id: string;
+  img_width: number;
+  img_height: number;
+  faces: DetectedFaceInfo[];
+}
+
+export interface CoStarSummary {
+  face_key: string;
+  avatar_data_url: string;
+  sample_file_id: string;
+  together_count: number;
+  total_count: number;
+  matched_profile_id?: string | null;
+  name?: string | null;
+}
+
+export type FocusPersonMode = "person_all" | "together";
+
+export interface FocusPersonResponse {
+  job: ScanStatusResponse;
+  profile: ProfileSummary;
+}
+
+export interface AuthUser {
+  user_id: string;
+  email: string;
+  name: string;
+  avatar_url?: string | null;
+  auth_provider: string;
+  created_at: string;
+}
+
+export interface AuthResponse {
+  token: string;
+  user: AuthUser;
+}

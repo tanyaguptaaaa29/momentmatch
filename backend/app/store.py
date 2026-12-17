@@ -4,15 +4,20 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 from pathlib import Path
+import re
+import secrets
 import shutil
 import sqlite3
 import threading
 from typing import Iterator, Optional
+import uuid
 import numpy as np
 
 from .config import SensitivityMode, SENSITIVITY_THRESHOLDS
-from .models import MatchedPhoto, ProfileSummary, RecentScanSummary, ScanJobStatus
+from .models import MatchedPhoto, ProfileSummary, RecentScanSummary, ScanJobStatus, TopPickMode, UserSummary
 
 
 def _utc_now() -> datetime:
@@ -21,6 +26,29 @@ def _utc_now() -> datetime:
 
 def _iso(dt: datetime) -> str:
     return dt.isoformat()
+
+
+def hash_password(password: str) -> str:
+    """Hash a password with random salt using PBKDF2-HMAC-SHA256."""
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return f"pbkdf2_sha256${salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: Optional[str]) -> bool:
+    """Verify a plaintext password against a stored PBKDF2 hash."""
+    if not stored_hash or "$" not in stored_hash:
+        return False
+    parts = stored_hash.split("$", 2)
+    if len(parts) != 3 or parts[0] != "pbkdf2_sha256":
+        return False
+    _, salt, hex_digest = parts
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return hmac.compare_digest(dk.hex(), hex_digest)
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 class EventVectorStore:
@@ -129,6 +157,7 @@ class EventVectorStore:
                     sensitivity TEXT NOT NULL DEFAULT 'balanced',
                     profile_id TEXT,
                     partner_profile_id TEXT,
+                    owner_id TEXT NOT NULL DEFAULT 'guest',
                     query_embedding BLOB,
                     error TEXT,
                     updated_at TEXT NOT NULL
@@ -137,9 +166,28 @@ class EventVectorStore:
                 CREATE TABLE IF NOT EXISTS saved_profiles (
                     profile_id TEXT PRIMARY KEY,
                     name TEXT NOT NULL DEFAULT 'Me',
+                    owner_id TEXT NOT NULL DEFAULT 'guest',
                     embedding BLOB NOT NULL,
                     selfie_count INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id TEXT PRIMARY KEY,
+                    email TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL,
+                    avatar_url TEXT,
+                    auth_provider TEXT NOT NULL DEFAULT 'email',
+                    password_hash TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS auth_sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS photo_marks (
@@ -155,7 +203,9 @@ class EventVectorStore:
             )
             self._ensure_column(conn, "jobs", "profile_id", "TEXT")
             self._ensure_column(conn, "jobs", "partner_profile_id", "TEXT")
+            self._ensure_column(conn, "jobs", "owner_id", "TEXT NOT NULL DEFAULT 'guest'")
             self._ensure_column(conn, "saved_profiles", "name", "TEXT NOT NULL DEFAULT 'Me'")
+            self._ensure_column(conn, "saved_profiles", "owner_id", "TEXT NOT NULL DEFAULT 'guest'")
 
     def _cleanup_folder_thumbs(self, folder_id: str) -> None:
         if self.thumbs_dir is not None:
@@ -250,14 +300,15 @@ class EventVectorStore:
         profile_id: Optional[str] = None,
         partner_profile_id: Optional[str] = None,
         cached: bool = False,
+        owner_id: str = "guest",
     ) -> None:
         with self._conn() as conn:
             conn.execute(
                 """
                 INSERT INTO jobs
                 (job_id, folder_id, status, message, total_photos, scanned_photos, indexed_faces, cached,
-                 sensitivity, profile_id, partner_profile_id, query_embedding, updated_at)
-                VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?)
+                 sensitivity, profile_id, partner_profile_id, owner_id, query_embedding, updated_at)
+                VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -268,6 +319,7 @@ class EventVectorStore:
                     sensitivity.value,
                     profile_id,
                     partner_profile_id,
+                    owner_id,
                     query_embedding.astype(np.float32).tobytes(),
                     _iso(_utc_now()),
                 ),
@@ -332,18 +384,18 @@ class EventVectorStore:
         with self._conn() as conn:
             return conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
 
-    def list_recent_jobs(self, limit: int = 5) -> list[RecentScanSummary]:
+    def list_recent_jobs(self, limit: int = 5, owner_id: str = "guest") -> list[RecentScanSummary]:
         with self._conn() as conn:
             rows = conn.execute(
                 """
                 SELECT j.job_id, j.folder_id, j.total_photos, j.indexed_faces, j.sensitivity, j.updated_at
                 FROM jobs j
                 JOIN folders f ON f.folder_id = j.folder_id AND f.status = 'completed'
-                WHERE j.status = 'completed'
+                WHERE j.status = 'completed' AND j.owner_id = ?
                 ORDER BY j.updated_at DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (owner_id, limit),
             ).fetchall()
         return [
             RecentScanSummary(
@@ -366,6 +418,7 @@ class EventVectorStore:
         preview_bytes: Optional[bytes],
         name: str = "Me",
         profile_id: str = "default",
+        owner_id: str = "guest",
     ) -> ProfileSummary:
         now_iso = _iso(_utc_now())
         clean_name = name.strip() or "Me"
@@ -375,10 +428,10 @@ class EventVectorStore:
         with self._conn() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO saved_profiles (profile_id, name, embedding, selfie_count, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO saved_profiles (profile_id, name, owner_id, embedding, selfie_count, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (profile_id, clean_name, embedding.astype(np.float32).tobytes(), selfie_count, now_iso),
+                (profile_id, clean_name, owner_id, embedding.astype(np.float32).tobytes(), selfie_count, now_iso),
             )
         return ProfileSummary(
             profile_id=profile_id,
@@ -388,20 +441,27 @@ class EventVectorStore:
             updated_at=now_iso,
         )
 
-    def get_profile_row(self, profile_id: str) -> Optional[sqlite3.Row]:
+    def get_profile_row(self, profile_id: str, owner_id: Optional[str] = None) -> Optional[sqlite3.Row]:
         with self._conn() as conn:
+            if owner_id is not None:
+                return conn.execute(
+                    "SELECT * FROM saved_profiles WHERE profile_id = ? AND owner_id = ?",
+                    (profile_id, owner_id),
+                ).fetchone()
             return conn.execute("SELECT * FROM saved_profiles WHERE profile_id = ?", (profile_id,)).fetchone()
 
-    def get_saved_profile_row(self) -> Optional[sqlite3.Row]:
+    def get_saved_profile_row(self, owner_id: str = "guest") -> Optional[sqlite3.Row]:
         with self._conn() as conn:
             return conn.execute(
-                "SELECT * FROM saved_profiles ORDER BY updated_at DESC LIMIT 1"
+                "SELECT * FROM saved_profiles WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 1",
+                (owner_id,),
             ).fetchone()
 
-    def list_profiles(self, base_url: str) -> list[ProfileSummary]:
+    def list_profiles(self, base_url: str, owner_id: str = "guest") -> list[ProfileSummary]:
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT profile_id, name, selfie_count, updated_at FROM saved_profiles ORDER BY updated_at DESC"
+                "SELECT profile_id, name, selfie_count, updated_at FROM saved_profiles WHERE owner_id = ? ORDER BY updated_at DESC",
+                (owner_id,),
             ).fetchall()
         out: list[ProfileSummary] = []
         for r in rows:
@@ -418,19 +478,156 @@ class EventVectorStore:
             )
         return out
 
-    def delete_profile(self, profile_id: str) -> None:
+    def delete_profile(self, profile_id: str, owner_id: Optional[str] = None) -> None:
+        with self._conn() as conn:
+            if owner_id is not None:
+                res = conn.execute(
+                    "DELETE FROM saved_profiles WHERE profile_id = ? AND owner_id = ?",
+                    (profile_id, owner_id),
+                )
+                if res.rowcount == 0:
+                    return
+            else:
+                conn.execute("DELETE FROM saved_profiles WHERE profile_id = ?", (profile_id,))
         (self.profiles_dir / f"{profile_id}.jpg").unlink(missing_ok=True)
         if profile_id == "default":
             self.legacy_selfie_path.unlink(missing_ok=True)
-        with self._conn() as conn:
-            conn.execute("DELETE FROM saved_profiles WHERE profile_id = ?", (profile_id,))
 
-    def clear_saved_profile(self) -> None:
-        self.legacy_selfie_path.unlink(missing_ok=True)
-        for p in self.profiles_dir.glob("*.jpg"):
-            p.unlink(missing_ok=True)
+    def clear_saved_profile(self, owner_id: str = "guest") -> None:
         with self._conn() as conn:
-            conn.execute("DELETE FROM saved_profiles")
+            rows = conn.execute(
+                "SELECT profile_id FROM saved_profiles WHERE owner_id = ?",
+                (owner_id,),
+            ).fetchall()
+            conn.execute("DELETE FROM saved_profiles WHERE owner_id = ?", (owner_id,))
+        if owner_id == "guest":
+            self.legacy_selfie_path.unlink(missing_ok=True)
+        for r in rows:
+            (self.profiles_dir / f"{r['profile_id']}.jpg").unlink(missing_ok=True)
+
+    # ---------- User accounts & sessions ----------
+
+    @staticmethod
+    def _row_to_user(row: sqlite3.Row) -> UserSummary:
+        return UserSummary(
+            user_id=row["user_id"],
+            email=row["email"],
+            name=row["name"],
+            avatar_url=row["avatar_url"],
+            auth_provider=row["auth_provider"],
+            created_at=row["created_at"],
+        )
+
+    def create_email_user(self, name: str, email: str, password: str) -> UserSummary:
+        norm_email = email.strip().lower()
+        clean_name = name.strip() or norm_email.split("@")[0]
+        user_id = f"u_{uuid.uuid4().hex[:12]}"
+        now_iso = _iso(_utc_now())
+        pw_hash = hash_password(password)
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (user_id, email, name, avatar_url, auth_provider, password_hash, created_at)
+                VALUES (?, ?, ?, NULL, 'email', ?, ?)
+                """,
+                (user_id, norm_email, clean_name, pw_hash, now_iso),
+            )
+        return UserSummary(
+            user_id=user_id,
+            email=norm_email,
+            name=clean_name,
+            avatar_url=None,
+            auth_provider="email",
+            created_at=now_iso,
+        )
+
+    def get_user_by_email(self, email: str) -> Optional[sqlite3.Row]:
+        with self._conn() as conn:
+            return conn.execute(
+                "SELECT * FROM users WHERE email = ?",
+                (email.strip().lower(),),
+            ).fetchone()
+
+    def get_user_by_id(self, user_id: str) -> Optional[UserSummary]:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        return self._row_to_user(row) if row is not None else None
+
+    def upsert_google_user(self, email: str, name: str, avatar_url: Optional[str] = None) -> UserSummary:
+        norm_email = email.strip().lower()
+        clean_name = name.strip() or norm_email.split("@")[0]
+        now_iso = _iso(_utc_now())
+        with self._conn() as conn:
+            existing = conn.execute("SELECT * FROM users WHERE email = ?", (norm_email,)).fetchone()
+            if existing is not None:
+                user_id = existing["user_id"]
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET name = COALESCE(NULLIF(?, ''), name),
+                        avatar_url = COALESCE(?, avatar_url),
+                        auth_provider = CASE WHEN password_hash IS NULL THEN 'google' ELSE auth_provider END
+                    WHERE user_id = ?
+                    """,
+                    (clean_name, avatar_url, user_id),
+                )
+                updated = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                assert updated is not None
+                return self._row_to_user(updated)
+
+            user_id = f"u_{uuid.uuid4().hex[:12]}"
+            conn.execute(
+                """
+                INSERT INTO users (user_id, email, name, avatar_url, auth_provider, password_hash, created_at)
+                VALUES (?, ?, ?, ?, 'google', NULL, ?)
+                """,
+                (user_id, norm_email, clean_name, avatar_url, now_iso),
+            )
+            return UserSummary(
+                user_id=user_id,
+                email=norm_email,
+                name=clean_name,
+                avatar_url=avatar_url,
+                auth_provider="google",
+                created_at=now_iso,
+            )
+
+    def create_session(self, user_id: str, ttl_days: int = 30) -> str:
+        raw_token = f"mm_{secrets.token_urlsafe(32)}"
+        now = _utc_now()
+        exp = now + timedelta(days=ttl_days)
+        with self._conn() as conn:
+            conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (_iso(now),))
+            conn.execute(
+                """
+                INSERT INTO auth_sessions (token_hash, user_id, created_at, expires_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (_hash_token(raw_token), user_id, _iso(now), _iso(exp)),
+            )
+        return raw_token
+
+    def get_user_by_session_token(self, raw_token: str) -> Optional[UserSummary]:
+        if not raw_token:
+            return None
+        now_iso = _iso(_utc_now())
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT u.*
+                FROM auth_sessions s
+                JOIN users u ON u.user_id = s.user_id
+                WHERE s.token_hash = ? AND s.expires_at > ?
+                """,
+                (_hash_token(raw_token), now_iso),
+            ).fetchone()
+        return self._row_to_user(row) if row is not None else None
+
+    def delete_session(self, raw_token: str) -> None:
+        if not raw_token:
+            return
+        with self._conn() as conn:
+            conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (_hash_token(raw_token),))
 
     # ---------- Favorites & saved marks ----------
 
@@ -461,7 +658,7 @@ class EventVectorStore:
     def get_photo_location(self, folder_id: str, file_id: str) -> Optional[sqlite3.Row]:
         with self._conn() as conn:
             return conn.execute(
-                "SELECT file_id, name, mime_type, thumbnail_url, local_path FROM photos WHERE folder_id = ? AND file_id = ?",
+                "SELECT file_id, name, folder_path, mime_type, thumbnail_url, local_path FROM photos WHERE folder_id = ? AND file_id = ?",
                 (folder_id, file_id),
             ).fetchone()
 
@@ -569,3 +766,278 @@ class EventVectorStore:
                 )
             )
         return matches
+
+    @staticmethod
+    def _burst_key(filename: str) -> tuple[str, Optional[int]]:
+        """Split a camera filename like IMG_4102.jpg into ('img_', 4102) to spot burst duplicates."""
+        stem = Path(filename).stem.lower()
+        m = re.match(r"^(.*?)(\d+)$", stem)
+        if not m:
+            return stem, None
+        return m.group(1), int(m.group(2))
+
+    def pick_top_best(
+        self,
+        folder_id: str,
+        query_embedding: np.ndarray,
+        sensitivity: SensitivityMode,
+        base_url: str,
+        mode: TopPickMode = TopPickMode.ALL,
+        limit: int = 10,
+        partner_embedding: Optional[np.ndarray] = None,
+    ) -> list[MatchedPhoto]:
+        """Select the top N diverse, sharpest, least-repetitive photos across chapters."""
+        candidates = self.search_matches(
+            folder_id=folder_id,
+            query_embedding=query_embedding,
+            sensitivity=sensitivity,
+            base_url=base_url,
+            partner_embedding=partner_embedding,
+        )
+        if mode == TopPickMode.SOLO:
+            candidates = [c for c in candidates if not c.is_group_photo]
+        elif mode == TopPickMode.GROUP:
+            candidates = [c for c in candidates if c.is_group_photo]
+        if not candidates or limit <= 0:
+            return []
+        if len(candidates) <= limit:
+            return candidates
+
+        q = query_embedding.astype(np.float32)
+        q_norm = float(np.linalg.norm(q))
+        if q_norm > 0:
+            q = q / q_norm
+
+        with self._conn() as conn:
+            emb_rows = conn.execute(
+                "SELECT file_id, det_score, embedding FROM face_embeddings WHERE folder_id = ?",
+                (folder_id,),
+            ).fetchall()
+
+        best_face_meta: dict[str, tuple[float, np.ndarray]] = {}
+        for er in emb_rows:
+            fid = er["file_id"]
+            vec = np.frombuffer(er["embedding"], dtype=np.float32)
+            det_s = float(er["det_score"])
+            # Keep the face closest to the query person for burst comparison.
+            sim_q = float(np.dot(vec, q)) if q_norm > 0 else det_s
+            prev = best_face_meta.get(fid)
+            if prev is None or sim_q > prev[0]:
+                best_face_meta[fid] = (det_s, vec)
+
+        base_scores: dict[str, float] = {}
+        for c in candidates:
+            det_s = best_face_meta.get(c.file_id, (0.75, None))[0]
+            fav_bonus = 25.0 if c.is_favorite else 0.0
+            res_bonus = 3.0 if (c.width and c.height and c.width * c.height >= 1_000_000) else 0.0
+            framing_bonus = 4.0 if (mode == TopPickMode.ALL and 1 <= c.face_count <= 3) else 0.0
+            base_scores[c.file_id] = c.similarity * 100.0 + det_s * 14.0 + fav_bonus + res_bonus + framing_bonus
+
+        selected: list[MatchedPhoto] = []
+        selected_ids: set[str] = set()
+        selected_vecs: list[np.ndarray] = []
+        selected_bursts: list[tuple[str, Optional[int]]] = []
+        chapter_counts: dict[str, int] = {}
+
+        pool = sorted(candidates, key=lambda c: base_scores[c.file_id], reverse=True)
+        while len(selected) < limit and pool:
+            best_item: Optional[MatchedPhoto] = None
+            best_adj = -1e9
+            for item in pool:
+                if item.file_id in selected_ids:
+                    continue
+                chap = item.folder_path.split("/")[0] if item.folder_path.strip() else "Main Album"
+                chap_n = chapter_counts.get(chap, 0)
+                chap_bonus = 14.0 / (1 + chap_n * 2)
+
+                burst_pen = 0.0
+                bk = self._burst_key(item.name)
+                if bk[1] is not None:
+                    for p_prefix, p_num in selected_bursts:
+                        if p_prefix == bk[0] and p_num is not None and abs(p_num - bk[1]) <= 3:
+                            burst_pen = 22.0
+                            break
+
+                emb_pen = 0.0
+                vec = best_face_meta.get(item.file_id, (0.0, None))[1]
+                if vec is not None and selected_vecs:
+                    max_dup = max(float(np.dot(vec, sv)) for sv in selected_vecs)
+                    if max_dup > 0.88:
+                        emb_pen = (max_dup - 0.85) * 180.0
+
+                adj = base_scores[item.file_id] + chap_bonus - burst_pen - emb_pen
+                if adj > best_adj:
+                    best_adj = adj
+                    best_item = item
+
+            if best_item is None:
+                break
+            selected.append(best_item)
+            selected_ids.add(best_item.file_id)
+            chap = best_item.folder_path.split("/")[0] if best_item.folder_path.strip() else "Main Album"
+            chapter_counts[chap] = chapter_counts.get(chap, 0) + 1
+            selected_bursts.append(self._burst_key(best_item.name))
+            vec = best_face_meta.get(best_item.file_id, (0.0, None))[1]
+            if vec is not None:
+                selected_vecs.append(vec)
+
+        return selected
+
+    def match_saved_profile(
+        self,
+        embedding: np.ndarray,
+        sensitivity: SensitivityMode,
+        owner_id: str = "guest",
+    ) -> Optional[tuple[str, str]]:
+        """Return (profile_id, name) if embedding matches any saved profile."""
+        threshold = self.thresholds[sensitivity]
+        q = embedding.astype(np.float32)
+        norm = float(np.linalg.norm(q))
+        if norm <= 0.0:
+            return None
+        q = q / norm
+
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT profile_id, name, embedding FROM saved_profiles WHERE owner_id = ?",
+                (owner_id,),
+            ).fetchall()
+
+        best_score = -1.0
+        best_match: Optional[tuple[str, str]] = None
+        for r in rows:
+            vec = np.frombuffer(r["embedding"], dtype=np.float32)
+            vn = float(np.linalg.norm(vec))
+            if vn <= 0.0:
+                continue
+            sim = float(np.dot(vec / vn, q))
+            if sim >= threshold and sim > best_score:
+                best_score = sim
+                best_match = (r["profile_id"], r["name"])
+        return best_match
+
+    def count_matches_for_embedding(
+        self,
+        folder_id: str,
+        embedding: np.ndarray,
+        sensitivity: SensitivityMode,
+    ) -> int:
+        """Count distinct photos in folder_id containing this face embedding."""
+        threshold = self.thresholds[sensitivity]
+        q = embedding.astype(np.float32)
+        norm = float(np.linalg.norm(q))
+        if norm <= 0.0:
+            return 0
+        q = q / norm
+
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT file_id, embedding FROM face_embeddings WHERE folder_id = ?",
+                (folder_id,),
+            ).fetchall()
+        if not rows:
+            return 0
+
+        mat = np.vstack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
+        sims = mat @ q
+        matched_files = {rows[i]["file_id"] for i in np.where(sims >= threshold)[0]}
+        return len(matched_files)
+
+    def discover_co_stars(
+        self,
+        folder_id: str,
+        query_embedding: np.ndarray,
+        sensitivity: SensitivityMode,
+        max_group_photos: int = 80,
+        max_people: int = 8,
+    ) -> list[tuple[np.ndarray, str, int, int]]:
+        """Cluster other faces appearing alongside the query user -> [(centroid, sample_file_id, together_cnt, total_cnt)]."""
+        threshold = self.thresholds[sensitivity]
+        q = query_embedding.astype(np.float32)
+        qn = float(np.linalg.norm(q))
+        if qn <= 0.0:
+            return []
+        q = q / qn
+
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT file_id, det_score, embedding FROM face_embeddings WHERE folder_id = ?",
+                (folder_id,),
+            ).fetchall()
+        if not rows:
+            return []
+
+        mat = np.vstack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
+        sims_q = mat @ q
+        user_files: dict[str, float] = {}
+        for idx in np.where(sims_q >= threshold)[0]:
+            fid = rows[idx]["file_id"]
+            s = float(sims_q[idx])
+            if s > user_files.get(fid, -1.0):
+                user_files[fid] = s
+        if not user_files:
+            return []
+
+        top_user_files = {
+            fid
+            for fid, _ in sorted(user_files.items(), key=lambda x: x[1], reverse=True)[:max_group_photos]
+        }
+
+        # Collect non-user face occurrences in the user's matched photos
+        clusters: list[dict] = []
+        cluster_thresh = max(0.46, threshold + 0.08)
+        for idx, row in enumerate(rows):
+            fid = row["file_id"]
+            if fid not in top_user_files:
+                continue
+            if float(sims_q[idx]) >= threshold:
+                continue
+            det_s = float(row["det_score"])
+            if det_s < 0.60:
+                continue
+            vec = mat[idx]
+
+            matched_c = None
+            best_c_sim = -1.0
+            for cl in clusters:
+                csim = float(np.dot(cl["centroid"], vec))
+                if csim >= cluster_thresh and csim > best_c_sim:
+                    best_c_sim = csim
+                    matched_c = cl
+
+            if matched_c is None:
+                clusters.append(
+                    {
+                        "sum": vec.copy(),
+                        "centroid": vec.copy(),
+                        "files": {fid},
+                        "best_det": det_s,
+                        "sample_file_id": fid,
+                    }
+                )
+            else:
+                if fid not in matched_c["files"]:
+                    matched_c["files"].add(fid)
+                    matched_c["sum"] += vec
+                    c = matched_c["sum"]
+                    cn = float(np.linalg.norm(c))
+                    if cn > 0:
+                        matched_c["centroid"] = c / cn
+                if det_s > matched_c["best_det"]:
+                    matched_c["best_det"] = det_s
+                    matched_c["sample_file_id"] = fid
+
+        # Keep frequent co-stars (fallback to single occurrences if small test album)
+        min_req = 2 if len(top_user_files) >= 4 else 1
+        ranked = [c for c in clusters if len(c["files"]) >= min_req]
+        if not ranked:
+            ranked = clusters
+        ranked.sort(key=lambda c: (len(c["files"]), c["best_det"]), reverse=True)
+
+        results: list[tuple[np.ndarray, str, int, int]] = []
+        for cl in ranked[:max_people]:
+            cvec = cl["centroid"]
+            all_sims = mat @ cvec
+            total_files = {rows[i]["file_id"] for i in np.where(all_sims >= threshold)[0]}
+            results.append((cvec, cl["sample_file_id"], len(cl["files"]), len(total_files)))
+        return results

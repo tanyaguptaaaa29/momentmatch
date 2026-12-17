@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager
 import io
+import json
 import mimetypes
 import os
 from pathlib import Path
@@ -32,20 +34,37 @@ from .drive_client import (
     list_folder_photos,
     resize_drive_thumbnail,
 )
-from .face_engine import FaceEngine, NoFaceFoundError, make_jpeg_thumbnail
+from .face_engine import FaceEngine, NoFaceFoundError, crop_face_avatar_jpeg, decode_image_rgb, make_jpeg_thumbnail
 from .models import (
+    AuthLoginRequest,
+    AuthRegisterRequest,
+    AuthResponse,
+    CoStarSummary,
+    DetectedFaceInfo,
     DriveExportRequest,
     DriveExportStatus,
+    FocusPersonMode,
+    FocusPersonRequest,
+    FocusPersonResponse,
+    GoogleAuthRequest,
+    MatchedPhoto,
+    NormalizedBox,
+    PhotoFacesResponse,
     PhotoMarkRequest,
     ProfileSummary,
     RecentScanSummary,
+    ReelJobStatus,
+    ReelTemplateId,
     RequeryRequest,
     SavedSelfieInfo,
     ScanJobStatus,
     ScanStatusResponse,
+    TopPicksRequest,
+    UserSummary,
     ZipDownloadRequest,
 )
-from .store import EventVectorStore
+from .reel_maker import ReelSlide, build_trending_reel_mp4
+from .store import EventVectorStore, verify_password
 
 mimetypes.add_type("font/ttf", ".ttf")
 
@@ -65,6 +84,9 @@ engine = FaceEngine(
 )
 _thumb_fetch_sem = asyncio.Semaphore(8)
 _drive_exports: dict[str, DriveExportStatus] = {}
+_reel_jobs: dict[str, ReelJobStatus] = {}
+_reel_paths: dict[str, Path] = {}
+_detected_faces_cache: dict[str, tuple[np.ndarray, Optional[bytes]]] = {}
 
 
 @asynccontextmanager
@@ -290,6 +312,43 @@ async def _run_scan_job(
         store.update_job(job_id, status=ScanJobStatus.FAILED, message="Scan failed", error=str(exc))
 
 
+def _extract_bearer_token(request: Request) -> Optional[str]:
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        tok = auth[7:].strip()
+        return tok or None
+    return None
+
+
+def _current_owner_id(request: Request) -> str:
+    token = _extract_bearer_token(request)
+    if not token:
+        return "guest"
+    user = store.get_user_by_session_token(token)
+    return user.user_id if user is not None else "guest"
+
+
+def _resolve_profile_id(owner_id: str, requested_id: Optional[str], clean_name: str) -> str:
+    if requested_id:
+        if owner_id != "guest" and requested_id == "default":
+            return f"p_{owner_id[:8]}_me"
+        return requested_id
+    if clean_name.lower() == "me":
+        return "default" if owner_id == "guest" else f"p_{owner_id[:8]}_me"
+    return f"p_{uuid.uuid4().hex[:8]}"
+
+
+async def _fetch_google_userinfo(access_token: str) -> dict:
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(
+            "https://www.googleapis.com/oauth2/v3/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+    if resp.status_code != 200:
+        raise HTTPException(status_code=401, detail="Google sign-in expired or invalid. Please try again.")
+    return resp.json()
+
+
 @app.get("/health")
 async def health():
     return {
@@ -298,6 +357,65 @@ async def health():
         "google_oauth_client_id": settings.google_oauth_client_id,
         "ttl_days": settings.index_ttl_days,
     }
+
+
+@app.post("/api/auth/register", response_model=AuthResponse)
+async def auth_register(body: AuthRegisterRequest):
+    email = body.email.strip().lower()
+    if "@" not in email or "." not in email.split("@", 1)[-1]:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+    if not body.name.strip():
+        raise HTTPException(status_code=400, detail="Please enter your full name.")
+    if store.get_user_by_email(email) is not None:
+        raise HTTPException(status_code=409, detail="An account with this email already exists. Please sign in.")
+    user = store.create_email_user(body.name, email, body.password)
+    token = store.create_session(user.user_id)
+    return AuthResponse(token=token, user=user)
+
+
+@app.post("/api/auth/login", response_model=AuthResponse)
+async def auth_login(body: AuthLoginRequest):
+    row = store.get_user_by_email(body.email)
+    if row is None:
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    if row["password_hash"] is None:
+        raise HTTPException(status_code=401, detail="This account uses Google Sign-In. Tap Continue with Google.")
+    if not verify_password(body.password, row["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    user = store.get_user_by_id(row["user_id"])
+    assert user is not None
+    token = store.create_session(user.user_id)
+    return AuthResponse(token=token, user=user)
+
+
+@app.post("/api/auth/google", response_model=AuthResponse)
+async def auth_google(body: GoogleAuthRequest):
+    info = await _fetch_google_userinfo(body.access_token)
+    email = str(info.get("email") or "").strip().lower()
+    if not email:
+        raise HTTPException(status_code=400, detail="Google account did not return an email address.")
+    name = str(info.get("name") or email.split("@")[0]).strip()
+    avatar_url = info.get("picture")
+    user = store.upsert_google_user(email=email, name=name, avatar_url=avatar_url)
+    token = store.create_session(user.user_id)
+    return AuthResponse(token=token, user=user)
+
+
+@app.get("/api/auth/me", response_model=UserSummary)
+async def auth_me(request: Request):
+    token = _extract_bearer_token(request)
+    user = store.get_user_by_session_token(token) if token else None
+    if user is None:
+        raise HTTPException(status_code=401, detail="Not signed in.")
+    return user
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request):
+    token = _extract_bearer_token(request)
+    if token:
+        store.delete_session(token)
+    return {"logged_out": True}
 
 
 @app.post("/api/scans", response_model=ScanStatusResponse)
@@ -326,7 +444,8 @@ async def create_scan(
         if content:
             selfie_bytes.append(content)
 
-    resolved_profile_id = profile_id
+    owner_id = _current_owner_id(request)
+    resolved_profile_id = _resolve_profile_id(owner_id, profile_id, profile_name.strip() or "Me") if (profile_id or selfie_bytes) else None
     if selfie_bytes:
         try:
             query_emb = await asyncio.to_thread(engine.encode_reference_selfies, selfie_bytes)
@@ -334,17 +453,21 @@ async def create_scan(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         preview = await asyncio.to_thread(make_jpeg_thumbnail, selfie_bytes[0], 320, 82)
         if not resolved_profile_id:
-            clean_name = profile_name.strip() or "Me"
-            resolved_profile_id = "default" if clean_name.lower() == "me" else f"p_{uuid.uuid4().hex[:8]}"
+            resolved_profile_id = _resolve_profile_id(owner_id, None, profile_name.strip() or "Me")
         store.save_profile(
             query_emb,
             len(selfie_bytes),
             preview,
             name=profile_name,
             profile_id=resolved_profile_id,
+            owner_id=owner_id,
         )
     else:
-        saved = store.get_profile_row(profile_id) if profile_id else store.get_saved_profile_row()
+        saved = (
+            store.get_profile_row(resolved_profile_id, owner_id=owner_id)
+            if resolved_profile_id
+            else store.get_saved_profile_row(owner_id=owner_id)
+        )
         if saved is None or (not use_saved_selfie and not profile_id and saved["embedding"] is None):
             raise HTTPException(status_code=422, detail="Please upload at least one clear photo of your face.")
         query_emb = np.frombuffer(saved["embedding"], dtype=np.float32)
@@ -361,6 +484,7 @@ async def create_scan(
         profile_id=resolved_profile_id,
         partner_profile_id=partner_profile_id,
         cached=is_cached,
+        owner_id=owner_id,
     )
 
     if is_cached and cached_row is not None:
@@ -382,7 +506,7 @@ async def create_scan(
 
 @app.get("/api/profiles", response_model=list[ProfileSummary])
 async def list_profiles(request: Request):
-    return store.list_profiles(_base_url(request))
+    return store.list_profiles(_base_url(request), owner_id=_current_owner_id(request))
 
 
 @app.post("/api/profiles", response_model=ProfileSummary)
@@ -402,9 +526,10 @@ async def create_or_update_profile(
     except NoFaceFoundError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     preview = await asyncio.to_thread(make_jpeg_thumbnail, selfie_bytes[0], 320, 82)
+    owner_id = _current_owner_id(request)
     clean_name = name.strip() or "Friend"
-    pid = profile_id or ("default" if clean_name.lower() == "me" else f"p_{uuid.uuid4().hex[:8]}")
-    summary = store.save_profile(emb, len(selfie_bytes), preview, name=clean_name, profile_id=pid)
+    pid = _resolve_profile_id(owner_id, profile_id, clean_name)
+    summary = store.save_profile(emb, len(selfie_bytes), preview, name=clean_name, profile_id=pid, owner_id=owner_id)
     base = _base_url(request)
     summary.preview_url = f"{base}/api/profiles/{pid}/image" if store.profile_image_path(pid).is_file() else None
     return summary
@@ -423,14 +548,14 @@ async def get_profile_image(profile_id: str):
 
 
 @app.delete("/api/profiles/{profile_id}")
-async def remove_profile(profile_id: str):
-    store.delete_profile(profile_id)
+async def remove_profile(profile_id: str, request: Request):
+    store.delete_profile(profile_id, owner_id=_current_owner_id(request))
     return {"deleted": True, "profile_id": profile_id}
 
 
 @app.get("/api/profile/selfie", response_model=SavedSelfieInfo)
 async def get_saved_selfie(request: Request):
-    row = store.get_saved_profile_row()
+    row = store.get_saved_profile_row(owner_id=_current_owner_id(request))
     if row is None:
         return SavedSelfieInfo(has_saved=False)
     base = _base_url(request)
@@ -447,8 +572,8 @@ async def get_saved_selfie(request: Request):
 
 
 @app.get("/api/profile/selfie/image")
-async def get_saved_selfie_image():
-    row = store.get_saved_profile_row()
+async def get_saved_selfie_image(request: Request):
+    row = store.get_saved_profile_row(owner_id=_current_owner_id(request))
     if row is None:
         raise HTTPException(status_code=404, detail="No saved selfie found.")
     path = store.profile_image_path(row["profile_id"])
@@ -462,14 +587,14 @@ async def get_saved_selfie_image():
 
 
 @app.delete("/api/profile/selfie", response_model=SavedSelfieInfo)
-async def delete_saved_selfie():
-    store.clear_saved_profile()
+async def delete_saved_selfie(request: Request):
+    store.clear_saved_profile(owner_id=_current_owner_id(request))
     return SavedSelfieInfo(has_saved=False)
 
 
 @app.get("/api/scans", response_model=list[RecentScanSummary])
-async def list_recent_scans(limit: int = Query(5, ge=1, le=20)):
-    return store.list_recent_jobs(limit=limit)
+async def list_recent_scans(request: Request, limit: int = Query(5, ge=1, le=20)):
+    return store.list_recent_jobs(limit=limit, owner_id=_current_owner_id(request))
 
 
 @app.get("/api/scans/{job_id}", response_model=ScanStatusResponse)
@@ -504,6 +629,257 @@ async def requery_scan(job_id: str, body: RequeryRequest, request: Request):
     updated = store.get_job(job_id)
     assert updated is not None
     return _build_job_response(updated, _base_url(request))
+
+
+@app.post("/api/scans/{job_id}/top-picks", response_model=list[MatchedPhoto])
+async def get_top_picks(job_id: str, body: TopPicksRequest, request: Request):
+    """Select the top N cleanest, non-burst, chapter-diverse photos for this scan."""
+    job_row = store.get_job(job_id)
+    if job_row is None:
+        raise HTTPException(status_code=404, detail="Scan job not found.")
+    if job_row["query_embedding"] is None:
+        return []
+
+    q = np.frombuffer(job_row["query_embedding"], dtype=np.float32)
+    partner_emb: Optional[np.ndarray] = None
+    if job_row["partner_profile_id"]:
+        prow = store.get_profile_row(job_row["partner_profile_id"])
+        if prow is not None:
+            partner_emb = np.frombuffer(prow["embedding"], dtype=np.float32)
+
+    return store.pick_top_best(
+        folder_id=job_row["folder_id"],
+        query_embedding=q,
+        sensitivity=SensitivityMode(job_row["sensitivity"]),
+        base_url=_base_url(request),
+        mode=body.mode,
+        limit=body.limit,
+        partner_embedding=partner_emb,
+    )
+
+
+def _bytes_to_data_url(raw: Optional[bytes]) -> str:
+    if not raw:
+        return ""
+    return f"data:image/jpeg;base64,{base64.b64encode(raw).decode('ascii')}"
+
+
+async def _load_photo_bytes_for_faces(
+    folder_id: str,
+    file_id: str,
+    oauth_token: Optional[str] = None,
+) -> Optional[bytes]:
+    cache_path = _thumb_cache_path(folder_id, file_id)
+    if cache_path.is_file():
+        return cache_path.read_bytes()
+    row = store.get_photo_location(folder_id, file_id)
+    if row is None:
+        return None
+    local_path = row["local_path"]
+    if local_path and Path(local_path).is_file():
+        return Path(local_path).read_bytes()
+    drive_thumb = row["thumbnail_url"]
+    if drive_thumb:
+        url = resize_drive_thumbnail(drive_thumb, settings.preview_thumb_max_px)
+        headers = {"Authorization": f"Bearer {oauth_token}"} if oauth_token else {}
+        try:
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code == 200 and resp.content:
+                    return resp.content
+        except httpx.HTTPError:
+            pass
+    try:
+        raw, _ = await fetch_full_resolution_photo(
+            file_id=file_id,
+            local_path=local_path,
+            api_key=settings.google_drive_api_key or None,
+            oauth_token=oauth_token,
+        )
+        return raw
+    except DriveAccessError:
+        return None
+
+
+@app.get("/api/scans/{job_id}/photos/{file_id}/faces", response_model=PhotoFacesResponse)
+async def detect_photo_faces(
+    job_id: str,
+    file_id: str,
+    oauth_token: Optional[str] = Query(None),
+):
+    """Detect all clickable faces in a photo, match against user/saved profiles, and return face avatars + boxes."""
+    job_row = store.get_job(job_id)
+    if job_row is None:
+        raise HTTPException(status_code=404, detail="Scan job not found.")
+    folder_id = job_row["folder_id"]
+    sensitivity = SensitivityMode(job_row["sensitivity"])
+    threshold = store.thresholds[sensitivity]
+
+    raw = await _load_photo_bytes_for_faces(folder_id, file_id, oauth_token)
+    if not raw:
+        return PhotoFacesResponse(file_id=file_id, img_width=1, img_height=1, faces=[])
+
+    rgb = await asyncio.to_thread(decode_image_rgb, raw)
+    if rgb is None:
+        return PhotoFacesResponse(file_id=file_id, img_width=1, img_height=1, faces=[])
+    ih, iw = rgb.shape[:2]
+    detected = await asyncio.to_thread(engine.detect_and_embed, raw)
+
+    q: Optional[np.ndarray] = None
+    if job_row["query_embedding"] is not None:
+        qv = np.frombuffer(job_row["query_embedding"], dtype=np.float32)
+        qn = float(np.linalg.norm(qv))
+        if qn > 0:
+            q = qv / qn
+
+    faces_out: list[DetectedFaceInfo] = []
+    for idx, (_score, emb, bbox) in enumerate(detected):
+        x1, y1, x2, y2 = bbox
+        cx1, cy1 = max(0, x1), max(0, y1)
+        cx2, cy2 = min(iw, x2), min(ih, y2)
+        if cx2 <= cx1 or cy2 <= cy1:
+            continue
+
+        is_user = bool(q is not None and float(np.dot(emb, q)) >= threshold)
+        job_owner = job_row["owner_id"] if "owner_id" in job_row.keys() else "guest"
+        prof_match = store.match_saved_profile(emb, sensitivity, owner_id=job_owner)
+        avatar_bytes = await asyncio.to_thread(crop_face_avatar_jpeg, raw, (cx1, cy1, cx2, cy2), 112)
+        match_cnt = store.count_matches_for_embedding(folder_id, emb, sensitivity)
+
+        face_key = f"f_{uuid.uuid4().hex[:12]}"
+        if len(_detected_faces_cache) > 500:
+            _detected_faces_cache.clear()
+        _detected_faces_cache[face_key] = (emb.astype(np.float32), avatar_bytes)
+
+        faces_out.append(
+            DetectedFaceInfo(
+                face_key=face_key,
+                bbox=NormalizedBox(
+                    x=round(cx1 / float(iw), 4),
+                    y=round(cy1 / float(ih), 4),
+                    w=round((cx2 - cx1) / float(iw), 4),
+                    h=round((cy2 - cy1) / float(ih), 4),
+                ),
+                avatar_data_url=_bytes_to_data_url(avatar_bytes),
+                is_current_user=is_user,
+                matched_profile_id=prof_match[0] if prof_match else None,
+                matched_profile_name=prof_match[1] if prof_match else None,
+                match_count=max(1, match_cnt),
+            )
+        )
+
+    return PhotoFacesResponse(file_id=file_id, img_width=iw, img_height=ih, faces=faces_out)
+
+
+@app.get("/api/scans/{job_id}/co-stars", response_model=list[CoStarSummary])
+async def list_scan_co_stars(
+    job_id: str,
+    oauth_token: Optional[str] = Query(None),
+):
+    """Discover frequent people appearing with the user in this album for 1-tap switching."""
+    job_row = store.get_job(job_id)
+    if job_row is None:
+        raise HTTPException(status_code=404, detail="Scan job not found.")
+    if job_row["query_embedding"] is None:
+        return []
+
+    folder_id = job_row["folder_id"]
+    sensitivity = SensitivityMode(job_row["sensitivity"])
+    q = np.frombuffer(job_row["query_embedding"], dtype=np.float32)
+
+    clusters = store.discover_co_stars(folder_id, q, sensitivity, max_group_photos=80, max_people=8)
+    out: list[CoStarSummary] = []
+
+    for cvec, sample_fid, together_cnt, total_cnt in clusters:
+        avatar_bytes: Optional[bytes] = None
+        raw = await _load_photo_bytes_for_faces(folder_id, sample_fid, oauth_token)
+        if raw:
+            dets = await asyncio.to_thread(engine.detect_and_embed, raw)
+            if dets:
+                best_det = max(dets, key=lambda d: float(np.dot(d[1], cvec)))
+                avatar_bytes = await asyncio.to_thread(crop_face_avatar_jpeg, raw, best_det[2], 112)
+
+        job_owner = job_row["owner_id"] if "owner_id" in job_row.keys() else "guest"
+        prof_match = store.match_saved_profile(cvec, sensitivity, owner_id=job_owner)
+        face_key = f"cs_{uuid.uuid4().hex[:12]}"
+        if len(_detected_faces_cache) > 500:
+            _detected_faces_cache.clear()
+        _detected_faces_cache[face_key] = (cvec.astype(np.float32), avatar_bytes)
+
+        out.append(
+            CoStarSummary(
+                face_key=face_key,
+                avatar_data_url=_bytes_to_data_url(avatar_bytes),
+                sample_file_id=sample_fid,
+                together_count=together_cnt,
+                total_count=max(together_cnt, total_cnt),
+                matched_profile_id=prof_match[0] if prof_match else None,
+                name=prof_match[1] if prof_match else None,
+            )
+        )
+    return out
+
+
+@app.post("/api/scans/{job_id}/focus-person", response_model=FocusPersonResponse)
+async def focus_on_detected_person(job_id: str, body: FocusPersonRequest, request: Request):
+    """Switch the active gallery to all photos of a tapped face or photos together with them."""
+    job_row = store.get_job(job_id)
+    if job_row is None:
+        raise HTTPException(status_code=404, detail="Scan job not found.")
+
+    cached = _detected_faces_cache.get(body.face_key)
+    if cached is None:
+        raise HTTPException(status_code=404, detail="Face selection expired; please tap the face again.")
+    face_emb, avatar_bytes = cached
+
+    sensitivity = SensitivityMode(job_row["sensitivity"])
+    job_owner = job_row["owner_id"] if "owner_id" in job_row.keys() else "guest"
+    existing_match = store.match_saved_profile(face_emb, sensitivity, owner_id=job_owner)
+
+    base = _base_url(request)
+    if existing_match and not (body.name and body.name.strip()):
+        pid, pname = existing_match
+        prow = store.get_profile_row(pid)
+        profile_summary = ProfileSummary(
+            profile_id=pid,
+            name=pname,
+            preview_url=f"{base}/api/profiles/{pid}/image" if store.profile_image_path(pid).is_file() else None,
+            selfie_count=prow["selfie_count"] if prow else 1,
+            updated_at=prow["updated_at"] if prow else "",
+        )
+    else:
+        existing_profiles = store.list_profiles(base, owner_id=job_owner)
+        clean_name = (body.name or "").strip() or (
+            existing_match[1] if existing_match else f"Person {len(existing_profiles) + 1}"
+        )
+        pid = existing_match[0] if existing_match else f"p_{uuid.uuid4().hex[:8]}"
+        profile_summary = store.save_profile(
+            embedding=face_emb,
+            selfie_count=1,
+            preview_bytes=avatar_bytes,
+            name=clean_name,
+            profile_id=pid,
+            owner_id=job_owner,
+        )
+        if store.profile_image_path(pid).is_file():
+            profile_summary.preview_url = f"{base}/api/profiles/{pid}/image"
+
+    if body.mode == FocusPersonMode.TOGETHER:
+        store.update_job(
+            job_id,
+            partner_profile_id=profile_summary.profile_id,
+        )
+    else:
+        store.update_job(
+            job_id,
+            profile_id=profile_summary.profile_id,
+            clear_partner=True,
+            query_embedding=face_emb,
+        )
+
+    updated = store.get_job(job_id)
+    assert updated is not None
+    return FocusPersonResponse(job=_build_job_response(updated, base), profile=profile_summary)
 
 
 @app.post("/api/folders/{folder_id}/marks")
@@ -773,6 +1149,191 @@ async def get_drive_export_status(export_id: str):
     if status_obj is None:
         raise HTTPException(status_code=404, detail="Drive export job not found.")
     return status_obj
+
+
+async def _fetch_reel_slide_bytes(
+    client: httpx.AsyncClient,
+    folder_id: str,
+    file_id: str,
+    oauth_token: Optional[str],
+) -> Optional[ReelSlide]:
+    row = store.get_photo_location(folder_id, file_id)
+    if row is None:
+        return None
+    chapter = row["folder_path"].split("/")[0] if row["folder_path"] else "Highlights"
+    local_path = row["local_path"]
+    if local_path and Path(local_path).is_file():
+        return ReelSlide(raw_bytes=Path(local_path).read_bytes(), chapter=chapter)
+
+    drive_thumb = row["thumbnail_url"]
+    if drive_thumb:
+        hd_thumb = resize_drive_thumbnail(drive_thumb, 1280)
+        headers = {"Authorization": f"Bearer {oauth_token}"} if oauth_token else {}
+        try:
+            resp = await client.get(hd_thumb, headers=headers)
+            if resp.status_code == 200 and resp.content:
+                return ReelSlide(raw_bytes=resp.content, chapter=chapter)
+        except httpx.HTTPError:
+            pass
+
+    cache_path = _thumb_cache_path(folder_id, file_id)
+    if cache_path.is_file():
+        return ReelSlide(raw_bytes=cache_path.read_bytes(), chapter=chapter)
+
+    try:
+        raw, _ = await fetch_full_resolution_photo(
+            file_id=file_id,
+            local_path=local_path,
+            api_key=settings.google_drive_api_key or None,
+            oauth_token=oauth_token,
+            client=client,
+        )
+        return ReelSlide(raw_bytes=raw, chapter=chapter)
+    except DriveAccessError:
+        return None
+
+
+async def _run_reel_job(
+    reel_id: str,
+    folder_id: str,
+    file_ids: list[str],
+    template: ReelTemplateId,
+    title: str,
+    include_music: bool,
+    oauth_token: Optional[str],
+    custom_audio_bytes: Optional[bytes],
+    custom_audio_ext: str,
+    base_url: str,
+) -> None:
+    status_obj = _reel_jobs[reel_id]
+    try:
+        sem = asyncio.Semaphore(5)
+        limits = httpx.Limits(max_connections=8, max_keepalive_connections=5)
+        async with httpx.AsyncClient(timeout=45.0, follow_redirects=True, limits=limits) as client:
+            async def get_one(fid: str) -> Optional[ReelSlide]:
+                async with sem:
+                    return await _fetch_reel_slide_bytes(client, folder_id, fid, oauth_token)
+
+            fetched = await asyncio.gather(*(get_one(fid) for fid in file_ids))
+
+        slides = [s for s in fetched if s is not None]
+        if not slides:
+            raise RuntimeError("Could not download photos for the reel.")
+
+        out_path = settings.data_dir / "reels" / f"{reel_id}.mp4"
+        status_obj.message = f"Rendering {template.value} reel ({len(slides)} photos)..."
+
+        def on_prog(done: int, total: int) -> None:
+            status_obj.rendered = done
+            status_obj.total = total
+            status_obj.progress_pct = min(95, int((done / max(1, total)) * 90))
+            status_obj.message = f"Rendering slide {done} / {total}..."
+
+        await asyncio.to_thread(
+            build_trending_reel_mp4,
+            slides,
+            out_path,
+            template,
+            title,
+            include_music,
+            custom_audio_bytes,
+            custom_audio_ext,
+            on_prog,
+        )
+        _reel_paths[reel_id] = out_path
+        status_obj.status = "completed"
+        status_obj.rendered = len(slides)
+        status_obj.total = len(slides)
+        status_obj.progress_pct = 100
+        status_obj.download_url = f"{base_url}/api/reels/{reel_id}/download"
+        status_obj.message = "Trending MP4 Reel is ready!"
+    except Exception as exc:
+        status_obj.status = "failed"
+        status_obj.error = str(exc)
+        status_obj.message = "Reel rendering failed."
+
+
+@app.post("/api/scans/{job_id}/reel", response_model=ReelJobStatus)
+async def create_trending_reel(
+    job_id: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    file_ids: str = Form(...),
+    template: ReelTemplateId = Form(ReelTemplateId.BEAT_DROP),
+    title: str = Form("My Wedding Highlights"),
+    include_music: bool = Form(True),
+    oauth_token: Optional[str] = Form(None),
+    audio_file: Optional[UploadFile] = File(default=None),
+):
+    """Render a vertical 9:16 trending MP4 reel from selected matched photos."""
+    job_row = store.get_job(job_id)
+    if job_row is None:
+        raise HTTPException(status_code=404, detail="Scan job not found.")
+
+    try:
+        parsed_ids = json.loads(file_ids)
+        if not isinstance(parsed_ids, list):
+            raise ValueError
+    except Exception:
+        parsed_ids = [x.strip() for x in file_ids.split(",") if x.strip()]
+
+    clean_ids = [str(fid) for fid in parsed_ids if fid][:25]
+    if not clean_ids:
+        raise HTTPException(status_code=400, detail="Select at least 1 photo to create a reel.")
+
+    audio_bytes: Optional[bytes] = None
+    audio_ext = ".mp3"
+    if audio_file is not None and audio_file.filename:
+        raw_audio = await audio_file.read()
+        if raw_audio:
+            audio_bytes = raw_audio
+            audio_ext = Path(audio_file.filename).suffix or ".mp3"
+
+    reel_id = uuid.uuid4().hex[:16]
+    status_obj = ReelJobStatus(
+        reel_id=reel_id,
+        status="running",
+        template=template,
+        total=len(clean_ids),
+        rendered=0,
+        progress_pct=5,
+        message=f"Preparing {len(clean_ids)} photos for your reel...",
+    )
+    _reel_jobs[reel_id] = status_obj
+    background_tasks.add_task(
+        _run_reel_job,
+        reel_id,
+        job_row["folder_id"],
+        clean_ids,
+        template,
+        title.strip() or "My Wedding Highlights",
+        include_music,
+        oauth_token,
+        audio_bytes,
+        audio_ext,
+        _base_url(request),
+    )
+    return status_obj
+
+
+@app.get("/api/reels/{reel_id}", response_model=ReelJobStatus)
+async def get_reel_status(reel_id: str):
+    status_obj = _reel_jobs.get(reel_id)
+    if status_obj is None:
+        raise HTTPException(status_code=404, detail="Reel job not found.")
+    return status_obj
+
+
+@app.get("/api/reels/{reel_id}/download")
+async def download_reel_mp4(reel_id: str):
+    path = _reel_paths.get(reel_id)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail="Reel MP4 file not found.")
+    return FileResponse(
+        path=str(path),
+        media_type="video/mp4",
+        filename=f"momentmatch_reel_{reel_id}.mp4",
+    )
 
 
 @app.get("/api/photos/{folder_id}/{file_id}/download")

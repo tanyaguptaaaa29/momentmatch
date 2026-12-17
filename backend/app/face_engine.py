@@ -57,6 +57,35 @@ def make_jpeg_thumbnail(raw_bytes: bytes, max_px: int = 560, quality: int = 78) 
         return None
 
 
+def crop_face_avatar_jpeg(
+    raw_bytes: bytes,
+    bbox: tuple[int, int, int, int],
+    size: int = 128,
+    quality: int = 84,
+) -> Optional[bytes]:
+    """Crop a padded square face avatar from an EXIF-corrected image."""
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            iw, ih = img.size
+            x1, y1, x2, y2 = bbox
+            bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+            side = int(max(bw, bh) * 1.45)
+            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+            left = max(0, cx - side // 2)
+            top = max(0, cy - int(side * 0.48))
+            right = min(iw, left + side)
+            bottom = min(ih, top + side)
+            if right <= left or bottom <= top:
+                return None
+            crop = img.crop((left, top, right, bottom)).resize((size, size), Image.Resampling.BILINEAR)
+            out = io.BytesIO()
+            crop.save(out, format="JPEG", quality=quality)
+            return out.getvalue()
+    except Exception:
+        return None
+
+
 def l2_normalize(vec: np.ndarray) -> np.ndarray:
     norm = float(np.linalg.norm(vec))
     if norm <= 1e-12:

@@ -308,3 +308,236 @@ def test_drive_export_creates_folder_and_copies_all_photos(tmp_path: Path, monke
         assert st["copied"] == 2
         assert st["failed"] == 0
         assert len(copied_calls) == 2
+
+
+def test_top_picks_and_trending_mp4_reel(tmp_path: Path, monkeypatch):
+    test_store = EventVectorStore(tmp_path / "reel.db", ttl_days=7, thumbs_dir=tmp_path / "thumbs")
+    monkeypatch.setattr(main_mod, "store", test_store)
+
+    album_dir = tmp_path / "album"
+    (album_dir / "Haldi").mkdir(parents=True)
+    (album_dir / "Sangeet").mkdir(parents=True)
+
+    p1 = album_dir / "Haldi" / "IMG_1001.jpg"
+    p2 = album_dir / "Haldi" / "IMG_1002.jpg"
+    p3 = album_dir / "Sangeet" / "IMG_2001.jpg"
+    Image.new("RGB", (640, 480), (245, 190, 60)).save(p1, "JPEG")
+    Image.new("RGB", (640, 480), (240, 180, 70)).save(p2, "JPEG")
+    Image.new("RGB", (480, 640), (180, 40, 110)).save(p3, "JPEG")
+
+    v_me = np.zeros(512, dtype=np.float32)
+    v_me[0] = 1.0
+    v_friend = np.zeros(512, dtype=np.float32)
+    v_friend[1] = 1.0
+
+    test_store.reset_folder_index("evt_reel", total_photos=3)
+    test_store.save_photo_faces("evt_reel", "r1", "IMG_1001.jpg", "image/jpeg", "Haldi", "", str(p1), 640, 480, [(0.96, v_me)])
+    test_store.save_photo_faces("evt_reel", "r2", "IMG_1002.jpg", "image/jpeg", "Haldi", "", str(p2), 640, 480, [(0.94, v_me)])
+    test_store.save_photo_faces("evt_reel", "r3", "IMG_2001.jpg", "image/jpeg", "Sangeet", "", str(p3), 480, 640, [(0.95, v_me), (0.91, v_friend)])
+    test_store.mark_folder_completed("evt_reel", indexed_faces=4)
+
+    test_store.create_job("job_reel", "evt_reel", SensitivityMode.BALANCED, v_me, cached=True)
+    test_store.update_job("job_reel", status=main_mod.ScanJobStatus.COMPLETED, total_photos=3, scanned_photos=3, indexed_faces=4)
+
+    with TestClient(main_mod.app) as client:
+        top_all = client.post("/api/scans/job_reel/top-picks", json={"mode": "all", "limit": 2})
+        assert top_all.status_code == 200
+        ids_all = [m["file_id"] for m in top_all.json()]
+        # Picks 1 from Haldi and 1 from Sangeet instead of 2 burst frames from Haldi
+        assert set(ids_all) == {"r1", "r3"}
+
+        top_solo = client.post("/api/scans/job_reel/top-picks", json={"mode": "solo", "limit": 10})
+        assert top_solo.status_code == 200
+        assert all(not m["is_group_photo"] for m in top_solo.json())
+
+        top_group = client.post("/api/scans/job_reel/top-picks", json={"mode": "group", "limit": 10})
+        assert top_group.status_code == 200
+        assert [m["file_id"] for m in top_group.json()] == ["r3"]
+
+        reel_res = client.post(
+            "/api/scans/job_reel/reel",
+            data={
+                "file_ids": '["r1","r3"]',
+                "template": "beat_drop",
+                "title": "Tanya Wedding",
+                "include_music": "true",
+            },
+        )
+        assert reel_res.status_code == 200
+        reel_id = reel_res.json()["reel_id"]
+
+        st_res = client.get(f"/api/reels/{reel_id}")
+        assert st_res.status_code == 200
+        assert st_res.json()["status"] == "completed", st_res.json().get("error")
+
+        dl_res = client.get(f"/api/reels/{reel_id}/download")
+        assert dl_res.status_code == 200
+        assert dl_res.headers["content-type"] == "video/mp4"
+        assert b"ftyp" in dl_res.content[:64]
+
+
+def test_tap_face_co_stars_and_focus_person(tmp_path: Path, monkeypatch):
+    test_store = EventVectorStore(tmp_path / "faces.db", ttl_days=7, thumbs_dir=tmp_path / "thumbs")
+    monkeypatch.setattr(main_mod, "store", test_store)
+
+    album_dir = tmp_path / "album"
+    album_dir.mkdir(parents=True)
+    duo_path = album_dir / "duo.jpg"
+    sis_path = album_dir / "sister_solo.jpg"
+    Image.new("RGB", (600, 400), (200, 120, 140)).save(duo_path, "JPEG")
+    Image.new("RGB", (400, 600), (140, 200, 160)).save(sis_path, "JPEG")
+
+    v_me = np.zeros(512, dtype=np.float32)
+    v_me[0] = 1.0
+    v_sis = np.zeros(512, dtype=np.float32)
+    v_sis[1] = 1.0
+
+    class TapFaceEngine:
+        def detect_and_embed(self, raw_bytes, det_size=None):
+            return [
+                (0.97, v_me, (60, 50, 200, 220)),
+                (0.95, v_sis, (320, 60, 460, 230)),
+            ]
+
+    monkeypatch.setattr(main_mod, "engine", TapFaceEngine())
+
+    test_store.reset_folder_index("evt_faces", total_photos=2)
+    test_store.save_photo_faces("evt_faces", "f_duo", "duo.jpg", "image/jpeg", "", "", str(duo_path), 600, 400, [(0.97, v_me), (0.95, v_sis)])
+    test_store.save_photo_faces("evt_faces", "f_sis", "sister_solo.jpg", "image/jpeg", "", "", str(sis_path), 400, 600, [(0.95, v_sis)])
+    test_store.mark_folder_completed("evt_faces", indexed_faces=3)
+
+    test_store.create_job("job_faces", "evt_faces", SensitivityMode.BALANCED, v_me, cached=True)
+    test_store.update_job("job_faces", status=main_mod.ScanJobStatus.COMPLETED, total_photos=2, scanned_photos=2, indexed_faces=3)
+
+    with TestClient(main_mod.app) as client:
+        faces_res = client.get("/api/scans/job_faces/photos/f_duo/faces")
+        assert faces_res.status_code == 200
+        faces_body = faces_res.json()
+        assert len(faces_body["faces"]) == 2
+        sis_face = [f for f in faces_body["faces"] if not f["is_current_user"]][0]
+        assert sis_face["match_count"] == 2
+        assert sis_face["avatar_data_url"].startswith("data:image/jpeg;base64,")
+
+        co_res = client.get("/api/scans/job_faces/co-stars")
+        assert co_res.status_code == 200
+        co_list = co_res.json()
+        assert len(co_list) == 1
+        assert co_list[0]["together_count"] == 1
+        assert co_list[0]["total_count"] == 2
+
+        # Tap sister's face -> show ALL her photos across the event
+        focus_all = client.post(
+            "/api/scans/job_faces/focus-person",
+            json={"face_key": sis_face["face_key"], "mode": "person_all", "name": "Sister"},
+        )
+        assert focus_all.status_code == 200
+        fa = focus_all.json()
+        assert fa["profile"]["name"] == "Sister"
+        assert {m["file_id"] for m in fa["job"]["matches"]} == {"f_duo", "f_sis"}
+
+        # Tap sister co-star -> Together (Me + Sister)
+        focus_duo = client.post(
+            "/api/scans/job_faces/focus-person",
+            json={"face_key": co_list[0]["face_key"], "mode": "together", "name": "Sister"},
+        )
+        assert focus_duo.status_code == 200
+        # Restore primary to v_me via requery or start fresh job to verify partner pairing
+        test_store.update_job("job_faces", query_embedding=v_me, profile_id="default")
+        chk = client.get("/api/scans/job_faces").json()
+        assert [m["file_id"] for m in chk["matches"]] == ["f_duo"]
+
+
+def test_user_auth_and_profile_isolation(tmp_path, monkeypatch):
+    test_store = EventVectorStore(db_path=tmp_path / "auth.db", ttl_days=7, thumbs_dir=tmp_path / "thumbs")
+    monkeypatch.setattr(main_mod, "store", test_store)
+
+    v_user = np.zeros(512, dtype=np.float32)
+    v_user[2] = 1.0
+
+    class AuthTestEngine:
+        def encode_reference_selfies(self, raw_bytes_list):
+            return v_user
+
+    monkeypatch.setattr(main_mod, "engine", AuthTestEngine())
+
+    async def fake_google_userinfo(access_token: str):
+        return {
+            "email": "priya@gmail.com",
+            "name": "Priya Sharma",
+            "picture": "https://example.com/priya.jpg",
+        }
+
+    monkeypatch.setattr(main_mod, "_fetch_google_userinfo", fake_google_userinfo)
+
+    selfie_path = tmp_path / "selfie.jpg"
+    Image.new("RGB", (120, 120), color=(220, 140, 160)).save(selfie_path, format="JPEG")
+    selfie_bytes = selfie_path.read_bytes()
+
+    with TestClient(main_mod.app) as client:
+        assert client.get("/api/auth/me").status_code == 401
+
+        reg = client.post(
+            "/api/auth/register",
+            json={"name": "Tanya Gupta", "email": "tanya@example.com", "password": "secret123"},
+        )
+        assert reg.status_code == 200
+        tok_a = reg.json()["token"]
+        assert reg.json()["user"]["email"] == "tanya@example.com"
+
+        dup = client.post(
+            "/api/auth/register",
+            json={"name": "Tanya2", "email": "TANYA@example.com", "password": "secret123"},
+        )
+        assert dup.status_code == 409
+
+        me_res = client.get("/api/auth/me", headers={"Authorization": f"Bearer {tok_a}"})
+        assert me_res.status_code == 200
+        assert me_res.json()["name"] == "Tanya Gupta"
+
+        bad_login = client.post(
+            "/api/auth/login",
+            json={"email": "tanya@example.com", "password": "wrongpassword"},
+        )
+        assert bad_login.status_code == 401
+
+        good_login = client.post(
+            "/api/auth/login",
+            json={"email": "tanya@example.com", "password": "secret123"},
+        )
+        assert good_login.status_code == 200
+        tok_a2 = good_login.json()["token"]
+
+        google_res = client.post(
+            "/api/auth/google",
+            json={"access_token": "ya29.fake-google-token-123456"},
+        )
+        assert google_res.status_code == 200
+        tok_b = google_res.json()["token"]
+        assert google_res.json()["user"]["auth_provider"] == "google"
+
+        # Save a "Me" profile for User A and verify User B does not see it
+        p_a = client.post(
+            "/api/profiles",
+            headers={"Authorization": f"Bearer {tok_a2}"},
+            data={"name": "Me"},
+            files={"selfies": ("me.jpg", selfie_bytes, "image/jpeg")},
+        )
+        assert p_a.status_code == 200
+        assert len(client.get("/api/profiles", headers={"Authorization": f"Bearer {tok_a2}"}).json()) == 1
+        assert len(client.get("/api/profiles", headers={"Authorization": f"Bearer {tok_b}"}).json()) == 0
+
+        # Also save a "Me" profile for User B -> should not collide with User A's profile_id
+        p_b = client.post(
+            "/api/profiles",
+            headers={"Authorization": f"Bearer {tok_b}"},
+            data={"name": "Me"},
+            files={"selfies": ("priya.jpg", selfie_bytes, "image/jpeg")},
+        )
+        assert p_b.status_code == 200
+        assert p_b.json()["profile_id"] != p_a.json()["profile_id"]
+        assert len(client.get("/api/profiles", headers={"Authorization": f"Bearer {tok_b}"}).json()) == 1
+
+        # Logout revokes session
+        out = client.post("/api/auth/logout", headers={"Authorization": f"Bearer {tok_a2}"})
+        assert out.status_code == 200
+        assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {tok_a2}"}).status_code == 401

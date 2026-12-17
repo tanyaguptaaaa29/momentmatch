@@ -2,16 +2,40 @@ import { Platform } from "react-native";
 import { File, Paths } from "expo-file-system";
 import * as MediaLibrary from "expo-media-library";
 import {
+  AuthResponse,
+  AuthUser,
+  CoStarSummary,
   DriveExportStatus,
+  FocusPersonMode,
+  FocusPersonResponse,
   MatchedPhoto,
+  PhotoFacesResponse,
   ProfileSummary,
   RecentScanSummary,
+  ReelAudioAsset,
+  ReelJobStatus,
+  ReelTemplateId,
   SavedSelfieInfo,
   ScanStatusResponse,
   SelfieAsset,
   SensitivityMode,
   ServerHealthInfo,
+  TopPickMode,
 } from "../types";
+
+let _apiAuthToken: string | null = null;
+
+export function setApiAuthToken(token: string | null): void {
+  _apiAuthToken = token ? token.trim() : null;
+}
+
+async function apiFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (_apiAuthToken && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${_apiAuthToken}`);
+  }
+  return fetch(url, { ...init, headers });
+}
 
 export function defaultBackendUrl(): string {
   const configured = process.env.EXPO_PUBLIC_API_URL?.trim();
@@ -64,17 +88,76 @@ async function appendSelfiesToForm(form: FormData, selfies: SelfieAsset[]): Prom
 }
 
 export async function fetchServerHealth(backendUrl: string): Promise<ServerHealthInfo> {
-  const res = await fetch(`${cleanBaseUrl(backendUrl)}/health`);
+  const res = await apiFetch(`${cleanBaseUrl(backendUrl)}/health`);
   return parseJsonOrThrow<ServerHealthInfo>(res);
 }
 
+export async function registerUser(params: {
+  backendUrl: string;
+  name: string;
+  email: string;
+  password: string;
+}): Promise<AuthResponse> {
+  const res = await apiFetch(`${cleanBaseUrl(params.backendUrl)}/api/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: params.name.trim(),
+      email: params.email.trim().toLowerCase(),
+      password: params.password,
+    }),
+  });
+  return parseJsonOrThrow<AuthResponse>(res);
+}
+
+export async function loginUser(params: {
+  backendUrl: string;
+  email: string;
+  password: string;
+}): Promise<AuthResponse> {
+  const res = await apiFetch(`${cleanBaseUrl(params.backendUrl)}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      email: params.email.trim().toLowerCase(),
+      password: params.password,
+    }),
+  });
+  return parseJsonOrThrow<AuthResponse>(res);
+}
+
+export async function loginWithGoogleToken(
+  backendUrl: string,
+  accessToken: string
+): Promise<AuthResponse> {
+  const res = await apiFetch(`${cleanBaseUrl(backendUrl)}/api/auth/google`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ access_token: accessToken.trim() }),
+  });
+  return parseJsonOrThrow<AuthResponse>(res);
+}
+
+export async function fetchCurrentUser(backendUrl: string): Promise<AuthUser> {
+  const res = await apiFetch(`${cleanBaseUrl(backendUrl)}/api/auth/me`);
+  return parseJsonOrThrow<AuthUser>(res);
+}
+
+export async function logoutUser(backendUrl: string): Promise<void> {
+  try {
+    await apiFetch(`${cleanBaseUrl(backendUrl)}/api/auth/logout`, { method: "POST" });
+  } catch {
+    // Best-effort server revoke; local session always clears
+  }
+}
+
 export async function fetchRecentScans(backendUrl: string): Promise<RecentScanSummary[]> {
-  const res = await fetch(`${cleanBaseUrl(backendUrl)}/api/scans?limit=5`);
+  const res = await apiFetch(`${cleanBaseUrl(backendUrl)}/api/scans?limit=5`);
   return parseJsonOrThrow<RecentScanSummary[]>(res);
 }
 
 export async function fetchProfiles(backendUrl: string): Promise<ProfileSummary[]> {
-  const res = await fetch(`${cleanBaseUrl(backendUrl)}/api/profiles`);
+  const res = await apiFetch(`${cleanBaseUrl(backendUrl)}/api/profiles`);
   return parseJsonOrThrow<ProfileSummary[]>(res);
 }
 
@@ -90,7 +173,7 @@ export async function saveNamedProfile(params: {
     form.append("profile_id", params.profileId);
   }
   await appendSelfiesToForm(form, params.selfies);
-  const res = await fetch(`${cleanBaseUrl(params.backendUrl)}/api/profiles`, {
+  const res = await apiFetch(`${cleanBaseUrl(params.backendUrl)}/api/profiles`, {
     method: "POST",
     body: form,
   });
@@ -98,19 +181,19 @@ export async function saveNamedProfile(params: {
 }
 
 export async function deleteProfile(backendUrl: string, profileId: string): Promise<void> {
-  const res = await fetch(`${cleanBaseUrl(backendUrl)}/api/profiles/${encodeURIComponent(profileId)}`, {
+  const res = await apiFetch(`${cleanBaseUrl(backendUrl)}/api/profiles/${encodeURIComponent(profileId)}`, {
     method: "DELETE",
   });
   await parseJsonOrThrow(res);
 }
 
 export async function fetchSavedSelfie(backendUrl: string): Promise<SavedSelfieInfo> {
-  const res = await fetch(`${cleanBaseUrl(backendUrl)}/api/profile/selfie`);
+  const res = await apiFetch(`${cleanBaseUrl(backendUrl)}/api/profile/selfie`);
   return parseJsonOrThrow<SavedSelfieInfo>(res);
 }
 
 export async function clearSavedSelfie(backendUrl: string): Promise<SavedSelfieInfo> {
-  const res = await fetch(`${cleanBaseUrl(backendUrl)}/api/profile/selfie`, { method: "DELETE" });
+  const res = await apiFetch(`${cleanBaseUrl(backendUrl)}/api/profile/selfie`, { method: "DELETE" });
   return parseJsonOrThrow<SavedSelfieInfo>(res);
 }
 
@@ -141,7 +224,7 @@ export async function startScan(params: {
 
   await appendSelfiesToForm(form, params.selfies);
 
-  const res = await fetch(`${base}/api/scans`, {
+  const res = await apiFetch(`${base}/api/scans`, {
     method: "POST",
     body: form,
   });
@@ -149,7 +232,7 @@ export async function startScan(params: {
 }
 
 export async function getScanStatus(backendUrl: string, jobId: string): Promise<ScanStatusResponse> {
-  const res = await fetch(`${cleanBaseUrl(backendUrl)}/api/scans/${jobId}`);
+  const res = await apiFetch(`${cleanBaseUrl(backendUrl)}/api/scans/${jobId}`);
   return parseJsonOrThrow<ScanStatusResponse>(res);
 }
 
@@ -163,7 +246,7 @@ export async function requeryScan(
     clearPartner?: boolean;
   }
 ): Promise<ScanStatusResponse> {
-  const res = await fetch(`${cleanBaseUrl(backendUrl)}/api/scans/${jobId}/requery`, {
+  const res = await apiFetch(`${cleanBaseUrl(backendUrl)}/api/scans/${jobId}/requery`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -264,6 +347,125 @@ export async function getDriveExportStatus(
 ): Promise<DriveExportStatus> {
   const res = await fetch(`${cleanBaseUrl(backendUrl)}/api/drive-exports/${exportId}`);
   return parseJsonOrThrow<DriveExportStatus>(res);
+}
+
+export async function fetchTopPicks(
+  backendUrl: string,
+  jobId: string,
+  mode: TopPickMode = "all",
+  limit = 10
+): Promise<MatchedPhoto[]> {
+  const res = await apiFetch(`${cleanBaseUrl(backendUrl)}/api/scans/${jobId}/top-picks`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode, limit }),
+  });
+  return parseJsonOrThrow<MatchedPhoto[]>(res);
+}
+
+export async function fetchPhotoFaces(
+  backendUrl: string,
+  jobId: string,
+  fileId: string,
+  oauthToken?: string
+): Promise<PhotoFacesResponse> {
+  const q = oauthToken?.trim() ? `?oauth_token=${encodeURIComponent(oauthToken.trim())}` : "";
+  const res = await apiFetch(`${cleanBaseUrl(backendUrl)}/api/scans/${jobId}/photos/${fileId}/faces${q}`);
+  return parseJsonOrThrow<PhotoFacesResponse>(res);
+}
+
+export async function fetchCoStars(
+  backendUrl: string,
+  jobId: string,
+  oauthToken?: string
+): Promise<CoStarSummary[]> {
+  const q = oauthToken?.trim() ? `?oauth_token=${encodeURIComponent(oauthToken.trim())}` : "";
+  const res = await apiFetch(`${cleanBaseUrl(backendUrl)}/api/scans/${jobId}/co-stars${q}`);
+  return parseJsonOrThrow<CoStarSummary[]>(res);
+}
+
+export async function focusOnPerson(params: {
+  backendUrl: string;
+  jobId: string;
+  faceKey: string;
+  mode: FocusPersonMode;
+  name?: string;
+}): Promise<FocusPersonResponse> {
+  const res = await apiFetch(`${cleanBaseUrl(params.backendUrl)}/api/scans/${params.jobId}/focus-person`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      face_key: params.faceKey,
+      mode: params.mode,
+      name: params.name?.trim() || null,
+      save_profile: true,
+    }),
+  });
+  return parseJsonOrThrow<FocusPersonResponse>(res);
+}
+
+export async function startReelRender(params: {
+  backendUrl: string;
+  jobId: string;
+  fileIds: string[];
+  template: ReelTemplateId;
+  title: string;
+  includeMusic: boolean;
+  oauthToken?: string;
+  audio?: ReelAudioAsset | null;
+}): Promise<ReelJobStatus> {
+  const form = new FormData();
+  form.append("file_ids", JSON.stringify(params.fileIds));
+  form.append("template", params.template);
+  form.append("title", params.title.trim() || "My Wedding Highlights");
+  form.append("include_music", String(params.includeMusic));
+  if (params.oauthToken?.trim()) {
+    form.append("oauth_token", params.oauthToken.trim());
+  }
+  if (params.audio?.file && Platform.OS === "web") {
+    form.append("audio_file", params.audio.file, params.audio.name);
+  }
+  const res = await fetch(`${cleanBaseUrl(params.backendUrl)}/api/scans/${params.jobId}/reel`, {
+    method: "POST",
+    body: form,
+  });
+  return parseJsonOrThrow<ReelJobStatus>(res);
+}
+
+export async function getReelStatus(backendUrl: string, reelId: string): Promise<ReelJobStatus> {
+  const res = await fetch(`${cleanBaseUrl(backendUrl)}/api/reels/${reelId}`);
+  return parseJsonOrThrow<ReelJobStatus>(res);
+}
+
+export async function downloadReelMp4(downloadUrl: string, template: ReelTemplateId): Promise<void> {
+  if (Platform.OS === "web") {
+    const resp = await fetch(downloadUrl);
+    if (!resp.ok) throw new Error(`Reel download failed (${resp.status})`);
+    const blob = await resp.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = `momentmatch_${template}_reel.mp4`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(objectUrl);
+    return;
+  }
+
+  const perm = await MediaLibrary.requestPermissionsAsync(true);
+  if (!perm.granted) {
+    throw new Error("Photo library permission is required to save the MP4 reel.");
+  }
+  const destination = new File(Paths.cache, `momentmatch_${template}_${Date.now()}.mp4`);
+  const downloaded = await File.downloadFileAsync(downloadUrl, destination, { idempotent: true });
+  try {
+    await MediaLibrary.saveToLibraryAsync(downloaded.uri);
+  } finally {
+    if (downloaded.exists) {
+      downloaded.delete();
+    }
+  }
 }
 
 export async function savePhotoToGallery(photo: MatchedPhoto, oauthToken?: string): Promise<void> {

@@ -1,7 +1,8 @@
 import { Platform } from "react-native";
 
 const GIS_SCRIPT_URL = "https://accounts.google.com/gsi/client";
-const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive";
+const GOOGLE_AUTH_AND_DRIVE_SCOPE =
+  "https://www.googleapis.com/auth/drive openid email profile";
 
 let gsiLoadPromise: Promise<void> | null = null;
 
@@ -59,7 +60,7 @@ export async function requestGoogleDriveAccessToken(clientId: string): Promise<s
   return new Promise<string>((resolve, reject) => {
     const tokenClient = w.google.accounts.oauth2.initTokenClient({
       client_id: cleanId,
-      scope: DRIVE_SCOPE,
+      scope: GOOGLE_AUTH_AND_DRIVE_SCOPE,
       callback: (resp: any) => {
         if (resp?.error) {
           reject(new Error(resp.error_description || resp.error || "Google Sign-In was cancelled."));

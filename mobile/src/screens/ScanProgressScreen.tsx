@@ -1,5 +1,5 @@
-import React, { useEffect } from "react";
-import { ActivityIndicator, Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import React, { useEffect, useRef, useState } from "react";
+import { ActivityIndicator, Animated, Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { buildThumbnailUrl, getScanStatus } from "../api/client";
 import { EventBackdrop } from "../components/EventBackdrop";
@@ -16,6 +16,13 @@ interface Props {
   onCancel: () => void;
 }
 
+const SCAN_TIPS = [
+  "Scanning Haldi, Mehndi, Sangeet & Wedding folders simultaneously...",
+  "Tip: Tap any co-star's face in the gallery to see all of their photos!",
+  "Tip: You can pick your own Best N shots and export an Instagram-ready .MP4 Reel.",
+  "Once indexed, friends get instant matches in under 1 second.",
+];
+
 export const ScanProgressScreen: React.FC<Props> = ({
   theme,
   backendUrl,
@@ -25,6 +32,25 @@ export const ScanProgressScreen: React.FC<Props> = ({
   onOpenLiveGallery,
   onCancel,
 }) => {
+  const [tipIdx, setTipIdx] = useState(0);
+  const pulseAnim = useRef(new Animated.Value(1)).current;
+
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulseAnim, { toValue: 1.08, duration: 900, useNativeDriver: true }),
+        Animated.timing(pulseAnim, { toValue: 1, duration: 900, useNativeDriver: true }),
+      ])
+    );
+    loop.start();
+    const tipTimer = setInterval(() => {
+      setTipIdx((prev) => (prev + 1) % SCAN_TIPS.length);
+    }, 3400);
+    return () => {
+      loop.stop();
+      clearInterval(tipTimer);
+    };
+  }, [pulseAnim]);
   useEffect(() => {
     if (job.status === "completed" || job.status === "failed") {
       return;
@@ -59,12 +85,12 @@ export const ScanProgressScreen: React.FC<Props> = ({
             </>
           ) : (
             <>
-              <View style={styles.spinnerRow}>
+              <Animated.View style={[styles.spinnerRow, { transform: [{ scale: pulseAnim }] }]}>
                 <ActivityIndicator size="large" color={theme.accent} />
                 <View style={[styles.pctPill, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
                   <Text style={[styles.pctText, { color: theme.accent }]}>{pct}%</Text>
                 </View>
-              </View>
+              </Animated.View>
 
               <Text style={styles.title}>
                 {job.status === "listing" ? "Opening Event Album..." : "Finding Your Moments Live..."}
@@ -99,11 +125,12 @@ export const ScanProgressScreen: React.FC<Props> = ({
                   </Text>
                   <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.liveStrip}>
                     {job.matches.slice(0, 10).map((m) => (
-                      <Image
-                        key={m.file_id}
-                        source={{ uri: buildThumbnailUrl(m, oauthToken) }}
-                        style={[styles.liveThumb, { borderColor: theme.accentBorder }]}
-                      />
+                      <Pressable key={m.file_id} onPress={onOpenLiveGallery}>
+                        <Image
+                          source={{ uri: buildThumbnailUrl(m, oauthToken) }}
+                          style={[styles.liveThumb, { borderColor: theme.accentBorder }]}
+                        />
+                      </Pressable>
                     ))}
                   </ScrollView>
                   <Pressable onPress={onOpenLiveGallery} style={[styles.liveBtn, { backgroundColor: theme.accent }]}>
@@ -114,9 +141,12 @@ export const ScanProgressScreen: React.FC<Props> = ({
                 </View>
               )}
 
-              <Text style={styles.tip}>
-                Once indexed, everyone else at the event gets instant matches in under 1 second.
-              </Text>
+              <View style={[styles.tipBox, { backgroundColor: theme.accentSoft, borderColor: theme.accentBorder }]}>
+                <Ionicons name="bulb-outline" size={15} color={theme.accent} />
+                <Text style={[styles.tip, { color: "#3F3F46", marginTop: 0, textAlign: "left", flex: 1 }]}>
+                  {SCAN_TIPS[tipIdx]}
+                </Text>
+              </View>
 
               <Pressable onPress={onCancel} style={styles.cancelLink}>
                 <Text style={styles.cancelText}>Cancel & Go Back</Text>
@@ -262,6 +292,17 @@ const styles = StyleSheet.create({
     color: "#FFFFFF",
     fontSize: 14,
     fontWeight: "800",
+  },
+  tipBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginTop: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 12,
+    borderWidth: 1,
+    width: "100%",
   },
   tip: {
     fontSize: 12,

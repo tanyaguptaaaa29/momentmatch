@@ -1,18 +1,33 @@
 import React, { useEffect, useState } from "react";
+import { ActivityIndicator, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
-import { defaultBackendUrl, fetchServerHealth, getScanStatus, startScan } from "./src/api/client";
+import {
+  defaultBackendUrl,
+  fetchCurrentUser,
+  fetchServerHealth,
+  getScanStatus,
+  logoutUser,
+  setApiAuthToken,
+  startScan,
+} from "./src/api/client";
+import { EventBackdrop } from "./src/components/EventBackdrop";
+import { AuthScreen } from "./src/screens/AuthScreen";
 import { GalleryScreen } from "./src/screens/GalleryScreen";
 import { HomeScreen } from "./src/screens/HomeScreen";
 import { ScanProgressScreen } from "./src/screens/ScanProgressScreen";
 import { EVENT_THEMES, EventThemeId } from "./src/theme/eventThemes";
-import { ScanStatusResponse, SelfieAsset, SensitivityMode } from "./src/types";
+import { AuthUser, ScanStatusResponse, SelfieAsset, SensitivityMode } from "./src/types";
+import { getStoredAuthToken, setStoredAuthToken } from "./src/utils/storage";
 
 export default function App() {
   const [themeId, setThemeId] = useState<EventThemeId>("wedding");
   const [backendUrl, setBackendUrl] = useState<string>(defaultBackendUrl);
   const [oauthToken, setOauthToken] = useState<string>("");
   const [googleClientId, setGoogleClientId] = useState<string>("");
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authChecked, setAuthChecked] = useState<boolean>(false);
+  const [guestMode, setGuestMode] = useState<boolean>(false);
   const [activeJob, setActiveJob] = useState<ScanStatusResponse | null>(null);
   const [viewingLiveGallery, setViewingLiveGallery] = useState<boolean>(false);
 
@@ -25,12 +40,67 @@ export default function App() {
         }
       })
       .catch(() => {});
+
+    const stored = getStoredAuthToken();
+    if (!stored) {
+      setApiAuthToken(null);
+      setAuthChecked(true);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setApiAuthToken(stored);
+    fetchCurrentUser(backendUrl)
+      .then((user) => {
+        if (!cancelled) {
+          setAuthUser(user);
+          setGuestMode(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setStoredAuthToken(null);
+          setApiAuthToken(null);
+          setAuthUser(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setAuthChecked(true);
+        }
+      });
+
     return () => {
       cancelled = true;
     };
   }, [backendUrl]);
 
   const theme = EVENT_THEMES[themeId];
+
+  const handleAuthSuccess = (payload: {
+    token: string;
+    user: AuthUser;
+    googleAccessToken?: string;
+  }) => {
+    setStoredAuthToken(payload.token);
+    setApiAuthToken(payload.token);
+    setAuthUser(payload.user);
+    setGuestMode(false);
+    if (payload.googleAccessToken) {
+      setOauthToken(payload.googleAccessToken);
+    }
+  };
+
+  const handleLogout = async () => {
+    await logoutUser(backendUrl);
+    setStoredAuthToken(null);
+    setApiAuthToken(null);
+    setAuthUser(null);
+    setGuestMode(false);
+    setActiveJob(null);
+    setViewingLiveGallery(false);
+  };
 
   const handleSubmitScan = async (payload: {
     driveUrl: string;
@@ -72,7 +142,23 @@ export default function App() {
     <SafeAreaProvider>
       <SafeAreaView style={{ flex: 1, backgroundColor: theme.canopyBg }} edges={["top", "bottom"]}>
         <StatusBar style="light" />
-        {!activeJob && (
+        {!authChecked && (
+          <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
+            <EventBackdrop theme={theme} />
+            <ActivityIndicator size="large" color={theme.gold} />
+          </View>
+        )}
+        {authChecked && !authUser && !guestMode && (
+          <AuthScreen
+            theme={theme}
+            backendUrl={backendUrl}
+            onChangeBackendUrl={setBackendUrl}
+            googleClientId={googleClientId}
+            onAuthSuccess={handleAuthSuccess}
+            onContinueAsGuest={() => setGuestMode(true)}
+          />
+        )}
+        {authChecked && (authUser || guestMode) && !activeJob && (
           <HomeScreen
             theme={theme}
             onSelectTheme={setThemeId}
@@ -82,11 +168,14 @@ export default function App() {
             onChangeOauthToken={setOauthToken}
             googleClientId={googleClientId}
             onChangeGoogleClientId={setGoogleClientId}
+            authUser={authUser}
+            onOpenAuth={() => setGuestMode(false)}
+            onLogout={handleLogout}
             onSubmitScan={handleSubmitScan}
             onOpenRecentJob={handleOpenRecentJob}
           />
         )}
-        {activeJob && !showGallery && (
+        {authChecked && (authUser || guestMode) && activeJob && !showGallery && (
           <ScanProgressScreen
             theme={theme}
             backendUrl={backendUrl}
@@ -97,7 +186,7 @@ export default function App() {
             onCancel={handleReset}
           />
         )}
-        {activeJob && showGallery && (
+        {authChecked && (authUser || guestMode) && activeJob && showGallery && (
           <GalleryScreen
             theme={theme}
             backendUrl={backendUrl}

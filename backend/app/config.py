@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     rec_model: str = "w600k_r50.onnx"
     ort_intra_threads: int = 2
     allow_local_folders: bool = True
+    auth_secret: str = "momentmatch-dev-secret"
 
     @field_validator("data_dir", "web_dir", mode="after")
     @classmethod
